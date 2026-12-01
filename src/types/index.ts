@@ -720,3 +720,34 @@ export interface QuickReply {
   created_at: string;
   updated_at: string;
 }
+
+// ============================================================
+// Bulk contact actions & CSV import mapping types
+// ============================================================
+
+export type BulkFieldUpdateMode = 'overwrite' | 'fill_empty';
+
+export type DeliverabilityStatus = 'valid' | 'undeliverable' | 'ecosystem_throttled';
+
+export interface BulkContactStandardFields {
+  name?: string;
+  email?: string;
+  company?: string;
+  deliverability_status?: DeliverabilityStatus;
+}
+
+export interface BulkContactFilterScope {
+  search?: string;
+  tagIds?: string[];
+}
+
+export type ImportDuplicateMode = 'skip' | 'fill_empty' | 'overwrite';
+
+export type ImportStandardField = 'phone' | 'name' | 'email' | 'company' | 'tags';
+
+export type ImportColumnTarget =
+  | { kind: 'ignore' }
+  | { kind: 'standard'; field: ImportStandardField }
+  | { kind: 'custom_existing'; customFieldId: string }
+  | { kind: 'custom_new'; fieldName: string };
+

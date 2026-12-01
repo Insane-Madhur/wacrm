@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import { toast } from 'sonner';
-import type { Contact, Tag, ContactTag } from '@/types';
+import type { Contact, Tag, ContactTag, CustomField } from '@/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -49,11 +49,15 @@ import {
   SlidersHorizontal,
   Filter,
   X,
+  Tag as TagIcon,
 } from 'lucide-react';
 import { ContactForm } from '@/components/contacts/contact-form';
 import { ContactDetailView } from '@/components/contacts/contact-detail-view';
 import { ImportModal } from '@/components/contacts/import-modal';
 import { CustomFieldsManager } from '@/components/contacts/custom-fields-manager';
+import { BulkEditDialog } from '@/components/contacts/bulk-edit-dialog';
+import { BulkTagsDialog } from '@/components/contacts/bulk-tags-dialog';
+import type { BulkTargetSpec } from '@/lib/contacts/bulk-update';
 import { useCan } from '@/hooks/use-can';
 import { GatedButton } from '@/components/ui/gated-button';
 import { useTranslations } from 'next-intl';
@@ -96,18 +100,28 @@ export default function ContactsPage() {
   const [deleteTarget, setDeleteTarget] = useState<Contact | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  // Bulk selection (page-scoped — only the loaded rows are selectable)
+  // Bulk selection (supports page-level row picks or all contacts matching current filters)
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selectAllMatching, setSelectAllMatching] = useState(false);
+  const [excludedMatching, setExcludedMatching] = useState<Set<string>>(
+    new Set()
+  );
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [bulkTagsOpen, setBulkTagsOpen] = useState(false);
 
-  // All tags for display
+  // All tags & custom fields for display and bulk editing
   const [tagsMap, setTagsMap] = useState<Record<string, Tag>>({});
+  const [customFields, setCustomFields] = useState<CustomField[]>([]);
 
   // Guards against out-of-order fetch responses: each fetchContacts run
   // claims a sequence number and only the latest is allowed to commit its
   // results. Without this, rapidly toggling tag filters could let a slower
   // earlier request resolve last and render stale rows.
   const fetchSeq = useRef(0);
+  const lastFilterKeyRef = useRef<string | null>(null);
+  const selectAllMatchingRef = useRef(false);
+  selectAllMatchingRef.current = selectAllMatching;
 
   const fetchTags = useCallback(async () => {
     const { data } = await supabase.from('tags').select('*');
@@ -124,13 +138,39 @@ export default function ContactsPage() {
     }
   }, [supabase]);
 
+  const fetchCustomFields = useCallback(async () => {
+    const { data } = await supabase
+      .from('custom_fields')
+      .select('*')
+      .order('created_at', { ascending: true });
+    if (data) {
+      setCustomFields(data as CustomField[]);
+    }
+  }, [supabase]);
+
+  const clearSelection = useCallback(() => {
+    setSelected(new Set());
+    setSelectAllMatching(false);
+    setExcludedMatching(new Set());
+  }, []);
+
   const fetchContacts = useCallback(async () => {
     const seq = ++fetchSeq.current;
     setLoading(true);
-    // The visible rows are about to change — drop any selection that
-    // referred to the old page/search results so the bulk bar can't
-    // act on rows the user can no longer see.
-    setSelected(new Set());
+
+    const filterKey = `${search.trim()}::${selectedTagIds.join(',')}`;
+    if (
+      lastFilterKeyRef.current !== null &&
+      lastFilterKeyRef.current !== filterKey
+    ) {
+      setSelected(new Set());
+      setSelectAllMatching(false);
+      setExcludedMatching(new Set());
+    } else if (!selectAllMatchingRef.current) {
+      // Keep page-scoped selection aligned with visible rows unless user opted into all-matching mode
+      setSelected(new Set());
+    }
+    lastFilterKeyRef.current = filterKey;
 
     const from = page * PAGE_SIZE;
     const to = from + PAGE_SIZE - 1;
@@ -233,9 +273,15 @@ export default function ContactsPage() {
   // synchronously in the effect body, so the cascade the lint rule
   // warns about doesn't apply here.
   useEffect(() => {
+    selectAllMatchingRef.current = selectAllMatching;
+  }, [selectAllMatching]);
+
+  useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchTags();
-  }, [fetchTags]);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    fetchCustomFields();
+  }, [fetchTags, fetchCustomFields]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -289,11 +335,46 @@ export default function ContactsPage() {
     setDeleteTarget(null);
   }
 
+  const isRowSelected = (id: string) =>
+    selectAllMatching ? !excludedMatching.has(id) : selected.has(id);
+
   const allOnPageSelected =
-    contacts.length > 0 && contacts.every((c) => selected.has(c.id));
-  const someOnPageSelected = contacts.some((c) => selected.has(c.id));
+    contacts.length > 0 && contacts.every((c) => isRowSelected(c.id));
+  const someOnPageSelected = contacts.some((c) => isRowSelected(c.id));
+
+  const effectiveSelectedCount = selectAllMatching
+    ? Math.max(0, totalCount - excludedMatching.size)
+    : selected.size;
+
+  const bulkTarget: BulkTargetSpec = selectAllMatching
+    ? {
+        mode: 'filter',
+        filter: {
+          search: search.trim() || undefined,
+          tagIds: selectedTagIds.length > 0 ? selectedTagIds : undefined,
+        },
+        excludedIds:
+          excludedMatching.size > 0 ? Array.from(excludedMatching) : undefined,
+      }
+    : {
+        mode: 'ids',
+        ids: Array.from(selected),
+      };
 
   function toggleSelectAll() {
+    if (selectAllMatching) {
+      if (allOnPageSelected) {
+        clearSelection();
+      } else {
+        setExcludedMatching((prev) => {
+          const next = new Set(prev);
+          contacts.forEach((c) => next.delete(c.id));
+          return next;
+        });
+      }
+      return;
+    }
+
     setSelected((prev) => {
       const next = new Set(prev);
       if (allOnPageSelected) {
@@ -306,6 +387,16 @@ export default function ContactsPage() {
   }
 
   function toggleSelect(id: string) {
+    if (selectAllMatching) {
+      setExcludedMatching((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+      return;
+    }
+
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -314,19 +405,42 @@ export default function ContactsPage() {
     });
   }
 
+  function handleBulkCompleted() {
+    clearSelection();
+    fetchContacts();
+  }
+
   async function handleBulkDelete() {
-    const ids = [...selected];
-    if (ids.length === 0) return;
+    if (effectiveSelectedCount === 0) return;
     setDeleting(true);
 
-    const { error } = await supabase.from('contacts').delete().in('id', ids);
-
-    if (error) {
-      toast.error(t('toastBulkFailedDelete'));
-    } else {
-      toast.success(t('toastBulkDeleted', { count: ids.length }));
-      setSelected(new Set());
+    try {
+      const response = await fetch('/api/contacts/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'delete',
+          target: bulkTarget,
+        }),
+      });
+      const body = (await response.json().catch(() => ({}))) as {
+        error?: string;
+        deletedCount?: number;
+      };
+      if (!response.ok) {
+        throw new Error(body.error ?? t('toastBulkFailedDelete'));
+      }
+      toast.success(
+        t('toastBulkDeleted', {
+          count: body.deletedCount ?? effectiveSelectedCount,
+        })
+      );
+      clearSelection();
       fetchContacts();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : t('toastBulkFailedDelete')
+      );
     }
 
     setDeleting(false);
@@ -517,17 +631,55 @@ export default function ContactsPage() {
         )}
       </div>
 
-      {/* Bulk action bar */}
-      {selected.size > 0 && (
-        <div className="flex items-center justify-between gap-4 rounded-lg border border-border bg-muted/40 px-4 py-2">
-          <p className="text-sm text-foreground">
-            {t('selectedCount', { count: selected.size })}
-          </p>
-          <div className="flex items-center gap-2">
+      {/* Sticky bulk action bar */}
+      {effectiveSelectedCount > 0 && (
+        <div className="sticky top-2 z-20 flex flex-col gap-2 rounded-lg border border-border bg-card/95 px-4 py-2.5 shadow-md backdrop-blur sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2 text-sm text-foreground">
+            <span className="font-medium">
+              {selectAllMatching
+                ? t('allMatchingSelectedCount', { count: effectiveSelectedCount })
+                : t('selectedCount', { count: effectiveSelectedCount })}
+            </span>
+            {!selectAllMatching &&
+              allOnPageSelected &&
+              totalCount > contacts.length && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectAllMatching(true);
+                    setExcludedMatching(new Set());
+                  }}
+                  className="text-xs font-medium text-primary hover:underline"
+                >
+                  {t('selectAllMatching', { count: totalCount })}
+                </button>
+              )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <GatedButton
+              variant="outline"
+              size="sm"
+              canAct={canEdit}
+              gateReason={tGate('reasons.editContacts')}
+              onClick={() => setBulkEditOpen(true)}
+            >
+              <Pencil className="size-3.5" />
+              {t('bulkEditBtn')}
+            </GatedButton>
+            <GatedButton
+              variant="outline"
+              size="sm"
+              canAct={canEdit}
+              gateReason={tGate('reasons.editContacts')}
+              onClick={() => setBulkTagsOpen(true)}
+            >
+              <TagIcon className="size-3.5" />
+              {t('bulkTagsBtn')}
+            </GatedButton>
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setSelected(new Set())}
+              onClick={clearSelection}
               className="text-muted-foreground hover:text-foreground"
             >
               {t('clearSelection')}
@@ -614,13 +766,35 @@ export default function ContactsPage() {
                 >
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     <Checkbox
-                      checked={selected.has(contact.id)}
+                      checked={isRowSelected(contact.id)}
                       onCheckedChange={() => toggleSelect(contact.id)}
                       aria-label={t('selectContact', { name: contact.name || contact.phone })}
                     />
                   </TableCell>
                   <TableCell className="text-foreground font-medium">
-                    {contact.name || <span className="text-muted-foreground italic">{t('unnamed')}</span>}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span>
+                        {contact.name || (
+                          <span className="text-muted-foreground italic">
+                            {t('unnamed')}
+                          </span>
+                        )}
+                      </span>
+                      {contact.deliverability_status &&
+                        contact.deliverability_status !== 'valid' && (
+                          <span
+                            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              contact.deliverability_status === 'undeliverable'
+                                ? 'bg-destructive/15 text-destructive'
+                                : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
+                            {contact.deliverability_status === 'undeliverable'
+                              ? t('deliverabilityBadgeUndeliverable')
+                              : t('deliverabilityBadgeThrottled')}
+                          </span>
+                        )}
+                    </div>
                   </TableCell>
                   <TableCell className="text-muted-foreground font-mono text-xs">
                     {contact.phone}
@@ -776,16 +950,43 @@ export default function ContactsPage() {
       <ImportModal
         open={importOpen}
         onOpenChange={setImportOpen}
-        onImported={fetchContacts}
+        onImported={() => {
+          fetchContacts();
+          fetchTags();
+          fetchCustomFields();
+        }}
       />
 
       {/* Custom Fields Manager (admin+) */}
       {canEditSettings && (
         <CustomFieldsManager
           open={customFieldsOpen}
-          onOpenChange={setCustomFieldsOpen}
+          onOpenChange={(nextOpen) => {
+            setCustomFieldsOpen(nextOpen);
+            if (!nextOpen) fetchCustomFields();
+          }}
         />
       )}
+
+      {/* Bulk Edit Fields Dialog */}
+      <BulkEditDialog
+        open={bulkEditOpen}
+        onOpenChange={setBulkEditOpen}
+        selectedCount={effectiveSelectedCount}
+        target={bulkTarget}
+        customFields={customFields}
+        onCompleted={handleBulkCompleted}
+      />
+
+      {/* Bulk Manage Tags Dialog */}
+      <BulkTagsDialog
+        open={bulkTagsOpen}
+        onOpenChange={setBulkTagsOpen}
+        selectedCount={effectiveSelectedCount}
+        target={bulkTarget}
+        tags={allTags}
+        onCompleted={handleBulkCompleted}
+      />
 
       {/* Delete Confirmation */}
       <Dialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
@@ -824,7 +1025,7 @@ export default function ContactsPage() {
               {t('deleteBulkTitle')}
             </DialogTitle>
             <DialogDescription className="text-muted-foreground">
-              {t('deleteBulkDesc', { count: selected.size })}
+              {t('deleteBulkDesc', { count: effectiveSelectedCount })}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="bg-popover border-border">

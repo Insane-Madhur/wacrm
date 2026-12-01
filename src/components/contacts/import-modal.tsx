@@ -1,124 +1,111 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
-import { createClient } from '@/lib/supabase/client';
-import { useAuth } from '@/hooks/use-auth';
-import {
-  dedupeByPhone,
-  isUniqueViolation,
-  normalizeKey,
-} from '@/lib/contacts/dedupe';
-import {
-  parseContactCsv,
-  type ParsedContactRow,
-} from '@/lib/contacts/parse-contact-csv';
-import {
-  assignImportedContactTags,
-  resolveImportTagIds,
-  type ContactTagAssignment,
-} from '@/lib/contacts/resolve-import-tags';
-import { cn } from '@/lib/utils';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslations } from 'next-intl';
 import { toast } from 'sonner';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FileSpreadsheet,
+  Loader2,
+  Upload,
+} from 'lucide-react';
+import { createClient } from '@/lib/supabase/client';
+import { useCan } from '@/hooks/use-can';
+import {
+  applyImportColumnMappings,
+  autoMapImportColumns,
+  parseCsvTable,
+  type MappedImportRow,
+} from '@/lib/contacts/import-mapping';
+import { normalizeKey } from '@/lib/contacts/dedupe';
+import { Button } from '@/components/ui/button';
 import {
   Dialog,
   DialogContent,
-  DialogHeader,
-  DialogTitle,
   DialogDescription,
   DialogFooter,
+  DialogHeader,
+  DialogTitle,
 } from '@/components/ui/dialog';
-import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import {
-  Upload,
-  FileText,
-  Loader2,
-  CheckCircle,
-  XCircle,
-  AlertTriangle,
-  Tag,
-} from 'lucide-react';
-import { useTranslations } from 'next-intl';
-
-const DEFAULT_TAG_COLOR = '#3b82f6';
-const PREVIEW_LIMIT = 5;
-
-function truncateFilename(name: string, max = 48): string {
-  if (name.length <= max) return name;
-  const ext = name.includes('.') ? name.slice(name.lastIndexOf('.')) : '';
-  const base = name.slice(0, name.length - ext.length);
-  const keep = max - ext.length - 1;
-  return `${base.slice(0, Math.max(keep, 12))}…${ext}`;
-}
-
-function PreviewCell({
-  value,
-  mono,
-  maxWidth = 'max-w-[9rem]',
-}: {
-  value: string;
-  mono?: boolean;
-  maxWidth?: string;
-}) {
-  return (
-    <span
-      className={cn(
-        'block truncate',
-        maxWidth,
-        mono && 'font-mono text-[11px]'
-      )}
-      title={value}
-    >
-      {value}
-    </span>
-  );
-}
-
-function ImportPreviewTags({
-  tagNames,
-  tagColorByKey,
-}: {
-  tagNames: string[];
-  tagColorByKey: Map<string, string>;
-}) {
-  const t = useTranslations('Contacts.importModal');
-
-  if (tagNames.length === 0) {
-    return <span className="text-muted-foreground">—</span>;
-  }
-
-  return (
-    <div className="flex min-w-[4.5rem] flex-wrap gap-1">
-      {tagNames.map((name) => {
-        const color =
-          tagColorByKey.get(name.trim().toLowerCase()) ?? DEFAULT_TAG_COLOR;
-        const isKnown = tagColorByKey.has(name.trim().toLowerCase());
-        return (
-          <span
-            key={name}
-            className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-[10px] leading-none font-medium"
-            style={{
-              backgroundColor: `${color}18`,
-              color,
-              border: `1px solid ${color}${isKnown ? '55' : '30'}`,
-            }}
-            title={isKnown ? name : t('willBeCreated', { name })}
-          >
-            <span
-              className="size-1.5 shrink-0 rounded-full"
-              style={{ backgroundColor: color }}
-            />
-            <span className="truncate">{name}</span>
-          </span>
-        );
-      })}
-    </div>
-  );
-}
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import type {
+  CustomField,
+  ImportColumnTarget,
+  ImportDuplicateMode,
+  ImportStandardField,
+} from '@/types';
 
 interface ImportModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onImported: () => void;
+}
+
+interface ImportSummary {
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  invalidCount: number;
+  ignoredNewCustomFields: string[];
+}
+
+const PREVIEW_ROW_LIMIT = 5;
+const IMPORT_BATCH_SIZE = 500;
+
+function targetToSelectValue(target: ImportColumnTarget): string {
+  switch (target.kind) {
+    case 'ignore':
+      return 'ignore';
+    case 'standard':
+      return `std:${target.field}`;
+    case 'custom_existing':
+      return `cf:${target.customFieldId}`;
+    case 'custom_new':
+      return 'new_custom';
+  }
+}
+
+function selectValueToTarget(
+  value: string,
+  fallbackHeader: string
+): ImportColumnTarget {
+  if (value === 'ignore') return { kind: 'ignore' };
+  if (value === 'new_custom') {
+    return { kind: 'custom_new', fieldName: fallbackHeader.trim() };
+  }
+  if (value.startsWith('std:')) {
+    return {
+      kind: 'standard',
+      field: value.slice(4) as ImportStandardField,
+    };
+  }
+  if (value.startsWith('cf:')) {
+    return {
+      kind: 'custom_existing',
+      customFieldId: value.slice(3),
+    };
+  }
+  return { kind: 'ignore' };
 }
 
 export function ImportModal({
@@ -128,565 +115,632 @@ export function ImportModal({
 }: ImportModalProps) {
   const t = useTranslations('Contacts.importModal');
   const supabase = createClient();
-  const { accountId, canEditSettings } = useAuth();
+  const canEditSettings = useCan('edit-settings');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const [file, setFile] = useState<File | null>(null);
-  const [parsedRows, setParsedRows] = useState<ParsedContactRow[]>([]);
-  const [hasTagsColumn, setHasTagsColumn] = useState(false);
-  const [hasCompanyColumn, setHasCompanyColumn] = useState(false);
-  const [tagColorByKey, setTagColorByKey] = useState<Map<string, string>>(
-    new Map()
-  );
+  const [customFields, setCustomFields] = useState<CustomField[]>([]);
+  const [loadingFields, setLoadingFields] = useState(false);
+
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [headers, setHeaders] = useState<string[]>([]);
+  const [rawRows, setRawRows] = useState<string[][]>([]);
+  const [mappings, setMappings] = useState<ImportColumnTarget[]>([]);
+  const [duplicateMode, setDuplicateMode] =
+    useState<ImportDuplicateMode>('skip');
+  const [dragging, setDragging] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [result, setResult] = useState<{
-    imported: number;
-    skipped: number;
-    invalidPhone: number;
-    failed: number;
-    failedDetails: { phone: string; name?: string; reason: string }[];
-    tagsAssigned: number;
-  } | null>(null);
+  const [summary, setSummary] = useState<ImportSummary | null>(null);
 
-  function reset() {
-    setFile(null);
-    setParsedRows([]);
-    setHasTagsColumn(false);
-    setHasCompanyColumn(false);
-    setTagColorByKey(new Map());
-    setResult(null);
-    if (fileInputRef.current) fileInputRef.current.value = '';
-  }
+  const resetFileState = useCallback(() => {
+    setFileName(null);
+    setHeaders([]);
+    setRawRows([]);
+    setMappings([]);
+    setDuplicateMode('skip');
+    setSummary(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  }, []);
 
-  function handleOpenChange(next: boolean) {
-    if (!next) reset();
-    onOpenChange(next);
-  }
-
-  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const selected = e.target.files?.[0];
-    if (!selected) return;
-
-    setFile(selected);
-    setResult(null);
-
-    const text = await selected.text();
-    const {
-      rows,
-      hasTagsColumn: csvHasTags,
-      hasCompanyColumn: csvHasCompany,
-    } = parseContactCsv(text);
-
-    if (rows.length === 0) {
-      toast.error(t('toastNoValidRows'));
-      setParsedRows([]);
-      setHasTagsColumn(false);
-      setHasCompanyColumn(false);
-      setTagColorByKey(new Map());
+  useEffect(() => {
+    if (!open) {
+      resetFileState();
       return;
     }
 
-    setParsedRows(rows);
-    setHasTagsColumn(csvHasTags);
-    setHasCompanyColumn(csvHasCompany);
+    let cancelled = false;
+    setLoadingFields(true);
+    supabase
+      .from('custom_fields')
+      .select('*')
+      .order('created_at', { ascending: true })
+      .then(({ data }) => {
+        if (cancelled) return;
+        setCustomFields((data ?? []) as CustomField[]);
+        setLoadingFields(false);
+      });
 
-    if (csvHasTags && accountId) {
-      const { data: tags } = await supabase
-        .from('tags')
-        .select('name, color')
-        .eq('account_id', accountId);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, resetFileState, supabase]);
 
-      const colors = new Map<string, string>();
-      for (const tag of tags ?? []) {
-        const key = tag.name.trim().toLowerCase();
-        if (!colors.has(key)) colors.set(key, tag.color);
+  const handleFile = useCallback(
+    (file: File) => {
+      if (!file.name.toLowerCase().endsWith('.csv')) {
+        toast.error(t('invalidFileType'));
+        return;
       }
-      setTagColorByKey(colors);
-    } else {
-      setTagColorByKey(new Map());
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = typeof reader.result === 'string' ? reader.result : '';
+        const parsed = parseCsvTable(text);
+        if (parsed.headers.length === 0 || parsed.rows.length === 0) {
+          toast.error(t('emptyCsvError'));
+          return;
+        }
+        setFileName(file.name);
+        setHeaders(parsed.headers);
+        setRawRows(parsed.rows);
+        setMappings(autoMapImportColumns(parsed.headers, customFields));
+        setSummary(null);
+      };
+      reader.onerror = () => {
+        toast.error(t('readFileError'));
+      };
+      reader.readAsText(file);
+    },
+    [customFields, t]
+  );
+
+  const hasPhoneMapping = useMemo(
+    () =>
+      mappings.some((m) => m.kind === 'standard' && m.field === 'phone'),
+    [mappings]
+  );
+
+  const mappedRows = useMemo(
+    () => applyImportColumnMappings(rawRows, mappings),
+    [rawRows, mappings]
+  );
+
+  const validMappedRows = useMemo(
+    () =>
+      mappedRows.filter(
+        (row) => row.phone.trim().length > 0 && normalizeKey(row.phone).length > 0
+      ),
+    [mappedRows]
+  );
+
+  const previewRows = useMemo(
+    () => mappedRows.slice(0, PREVIEW_ROW_LIMIT),
+    [mappedRows]
+  );
+
+  const previewColumns = useMemo(() => {
+    const cols: { key: string; label: string; getValue: (r: MappedImportRow) => string }[] = [];
+    const seen = new Set<string>();
+
+    for (const target of mappings) {
+      if (target.kind === 'ignore') continue;
+      if (target.kind === 'standard') {
+        const key = `std:${target.field}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        cols.push({
+          key,
+          label: t(`standardFields.${target.field}`),
+          getValue: (r) =>
+            target.field === 'tags'
+              ? r.tagsList.join(', ')
+              : (r[target.field] ?? ''),
+        });
+      } else if (target.kind === 'custom_existing') {
+        const key = `cf:${target.customFieldId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const cf = customFields.find((f) => f.id === target.customFieldId);
+        cols.push({
+          key,
+          label: cf?.field_name ?? t('customFieldFallback'),
+          getValue: (r) => r.customValuesById[target.customFieldId] ?? '',
+        });
+      } else if (target.kind === 'custom_new' && canEditSettings) {
+        const cleanName = target.fieldName.trim();
+        if (!cleanName) continue;
+        const key = `new:${cleanName.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        cols.push({
+          key,
+          label: `${cleanName} (${t('newFieldBadge')})`,
+          getValue: (r) => r.newCustomValuesByName[cleanName] ?? '',
+        });
+      }
     }
-  }
 
-  async function handleImport() {
-    if (parsedRows.length === 0) return;
-    setImporting(true);
+    return cols;
+  }, [canEditSettings, customFields, mappings, t]);
 
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      const user = session?.user;
-      if (!user) throw new Error(t('notAuthenticated'));
-      if (!accountId)
-        throw new Error(t('notLinkedToAccount'));
+  const customFieldNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const cf of customFields) map.set(cf.id, cf.field_name);
+    return map;
+  }, [customFields]);
 
-      let imported = 0;
-      let skipped = 0;
-      let failed = 0;
-      const failedDetails: { phone: string; name?: string; reason: string }[] =
-        [];
-
-      // 1) De-dupe within the file by normalized phone (keep first).
-      //    Rows with no usable phone at all are counted separately —
-      //    they never duplicated anything, so lumping them into
-      //    `skipped` would misreport them as dupes (see dedupeByPhone).
-      const {
-        unique,
-        duplicates: inFileDupes,
-        invalid: invalidPhone,
-      } = dedupeByPhone(parsedRows);
-      skipped += inFileDupes;
-
-      // 2) Skip numbers already in this account. One read of the
-      //    generated `phone_normalized` column (migration 022) → Set.
-      const { data: existingRows } = await supabase
-        .from('contacts')
-        .select('phone_normalized')
-        .eq('account_id', accountId);
-      const existing = new Set(
-        (existingRows ?? [])
-          .map(
-            (r) => (r as { phone_normalized: string | null }).phone_normalized
-          )
-          .filter((p): p is string => !!p)
-      );
-
-      const toInsert = unique.filter((row) => {
-        if (existing.has(normalizeKey(row.phone))) {
-          skipped++;
-          return false;
-        }
-        return true;
-      });
-
-      // 3) Resolve tag names → ids (admin+ may auto-create missing tags).
-      //    Skip the round-trip when the import carries no tag names.
-      const allTagNames = toInsert.flatMap((row) => row.tagNames);
-      let tagIdByKey = new Map<string, string>();
-      let skippedNames: string[] = [];
-      if (allTagNames.length > 0) {
-        ({ tagIdByKey, skippedNames } = await resolveImportTagIds(supabase, {
-          accountId,
-          userId: user.id,
-          tagNames: allTagNames,
-          canCreateTags: canEditSettings,
-        }));
-      }
-
-      const tagAssignments: ContactTagAssignment[] = [];
-
-      // 4) Batch insert the genuinely-new rows in chunks of 50. The DB
-      //    unique index is the backstop: a 23505 (race, or a format
-      //    that normalizes equal) counts as skipped, not failed.
-      const chunkSize = 50;
-
-      for (let i = 0; i < toInsert.length; i += chunkSize) {
-        const chunk = toInsert.slice(i, i + chunkSize);
-        const rows = chunk.map((row) => ({
-          user_id: user.id,
-          account_id: accountId,
-          phone: row.phone,
-          name: row.name || null,
-          email: row.email || null,
-          company: row.company || null,
-        }));
-
-        const { data, error } = await supabase
-          .from('contacts')
-          .insert(rows)
-          .select('id');
-
-        if (error) {
-          // Retry individually so one bad/duplicate row doesn't sink
-          // the whole chunk.
-          for (let j = 0; j < rows.length; j++) {
-            const row = rows[j];
-            const source = chunk[j];
-            const { data: singleData, error: singleErr } = await supabase
-              .from('contacts')
-              .insert(row)
-              .select('id')
-              .single();
-
-            if (!singleErr && singleData) {
-              imported++;
-              if (source.tagNames.length > 0) {
-                tagAssignments.push({
-                  contactId: singleData.id,
-                  tagNames: source.tagNames,
-                });
-              }
-            } else if (isUniqueViolation(singleErr)) {
-              skipped++;
-            } else {
-              failed++;
-              // Keep the actual DB error instead of discarding it —
-              // "N contacts failed" with no reason attached left no
-              // way to tell an RLS/constraint failure from a fluke,
-              // let alone which contact it was.
-              console.error(
-                '[contacts import] insert failed for',
-                row.phone,
-                singleErr
-              );
-              failedDetails.push({
-                phone: row.phone,
-                name: row.name ?? undefined,
-                reason:
-                  (singleErr as { message?: string } | null)?.message ||
-                  t('unknownReason'),
-              });
-            }
-          }
-        } else {
-          const inserted = data ?? [];
-          imported += inserted.length;
-          // inserted[j] ↔ chunk[j] only holds because a single INSERT
-          // preserves RETURNING order. If this path is ever split into
-          // parallel inserts, zip by phone or returned id instead.
-          for (let j = 0; j < inserted.length; j++) {
-            const source = chunk[j];
-            if (!source || source.tagNames.length === 0) continue;
-            tagAssignments.push({
-              contactId: inserted[j].id,
-              tagNames: source.tagNames,
-            });
-          }
-        }
-      }
-
-      // 5) Wire tags onto the contacts we just created. Failure here must
-      //    not mask a successful contact import.
-      let tagsAssigned = 0;
-      try {
-        tagsAssigned = await assignImportedContactTags(
-          supabase,
-          tagAssignments,
-          tagIdByKey
+  const describeMapping = (target: ImportColumnTarget): string => {
+    switch (target.kind) {
+      case 'ignore':
+        return t('skipColumn');
+      case 'standard':
+        return t(`standardFields.${target.field}`);
+      case 'custom_existing':
+        return (
+          customFieldNameById.get(target.customFieldId) ??
+          t('customFieldFallback')
         );
-      } catch {
-        toast.warning(t('toastTagsWarning'));
+      case 'custom_new':
+        return t('createNewCustomFieldLabel');
+    }
+  };
+
+  const sampleValueForColumn = (colIdx: number): string => {
+    for (let i = 0; i < Math.min(rawRows.length, 5); i++) {
+      const val = rawRows[i]?.[colIdx]?.trim();
+      if (val) return val;
+    }
+    return '';
+  };
+
+  const updateMappingAt = (colIdx: number, nextTarget: ImportColumnTarget) => {
+    if (nextTarget.kind === 'custom_new' && !canEditSettings) {
+      return;
+    }
+    setMappings((prev) =>
+      prev.map((m, idx) => (idx === colIdx ? nextTarget : m))
+    );
+  };
+
+  const handleImport = async () => {
+    if (!hasPhoneMapping || validMappedRows.length === 0) return;
+
+    // Collect any requested new custom field names (only if admin+)
+    const newCustomFieldNames = canEditSettings
+      ? Array.from(
+          new Set(
+            mappings
+              .filter(
+                (m): m is Extract<ImportColumnTarget, { kind: 'custom_new' }> =>
+                  m.kind === 'custom_new'
+              )
+              .map((m) => m.fieldName.trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
+
+    setImporting(true);
+    try {
+      const totals: ImportSummary = {
+        importedCount: 0,
+        updatedCount: 0,
+        skippedCount: mappedRows.length - validMappedRows.length,
+        invalidCount: mappedRows.length - validMappedRows.length,
+        ignoredNewCustomFields: [],
+      };
+      const ignoredSet = new Set<string>();
+
+      for (let i = 0; i < validMappedRows.length; i += IMPORT_BATCH_SIZE) {
+        const batch = validMappedRows.slice(i, i + IMPORT_BATCH_SIZE);
+        const response = await fetch('/api/contacts/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rows: batch,
+            duplicateMode,
+            newCustomFieldNames,
+          }),
+        });
+        const body = (await response.json().catch(() => ({}))) as {
+          error?: string;
+          importedCount?: number;
+          updatedCount?: number;
+          skippedCount?: number;
+          invalidCount?: number;
+          ignoredNewCustomFields?: string[];
+        };
+        if (!response.ok) {
+          throw new Error(body.error ?? t('importError'));
+        }
+        totals.importedCount += body.importedCount ?? 0;
+        totals.updatedCount += body.updatedCount ?? 0;
+        totals.skippedCount += body.skippedCount ?? 0;
+        totals.invalidCount += body.invalidCount ?? 0;
+        for (const name of body.ignoredNewCustomFields ?? []) {
+          ignoredSet.add(name);
+        }
       }
 
-      setResult({
-        imported,
-        skipped,
-        invalidPhone,
-        failed,
-        failedDetails,
-        tagsAssigned,
-      });
-      if (imported > 0) {
-        toast.success(t('toastImported', { count: imported }));
-        onImported();
-      }
-      if (tagsAssigned > 0) {
-        toast.success(t('toastTagsAssigned', { count: tagsAssigned }));
-      }
-      if (skippedNames.length > 0) {
-        const sample = skippedNames.slice(0, 3).join(', ');
-        const more =
-          skippedNames.length > 3 ? t('toastTagsSkippedMore', { count: skippedNames.length - 3 }) : '';
-        toast.info(t('toastTagsSkipped', { sample, more }));
-      }
-      if (skipped > 0) {
-        toast.info(t('toastSkipped', { count: skipped }));
-      }
-      if (invalidPhone > 0) {
-        toast.warning(t('toastInvalidPhone', { count: invalidPhone }));
-      }
-      if (failed > 0) {
-        toast.error(t('toastFailed', { count: failed }));
-      }
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : t('toastError');
-      toast.error(message);
+      totals.ignoredNewCustomFields = Array.from(ignoredSet);
+      setSummary(totals);
+      toast.success(
+        t('importSuccessToast', {
+          imported: totals.importedCount,
+          updated: totals.updatedCount,
+        })
+      );
+      onImported();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('importError'));
     } finally {
       setImporting(false);
     }
-  }
-
-  const preview = parsedRows.slice(0, PREVIEW_LIMIT);
-  // Tags: OR — show when the CSV declares a column or preview rows carry
-  // values, so an all-empty tags column still renders for validation.
-  const previewHasTags =
-    hasTagsColumn || preview.some((row) => row.tagNames.length > 0);
-  // Company: AND — hide unless the CSV declares it and preview has data,
-  // avoiding an all-dash column that wastes horizontal space.
-  const previewHasCompany =
-    hasCompanyColumn && preview.some((row) => row.company?.trim());
-
-  const tagStats = useMemo(() => {
-    const names = new Set<string>();
-    let rowsWithTags = 0;
-    for (const row of parsedRows) {
-      if (row.tagNames.length === 0) continue;
-      rowsWithTags++;
-      for (const name of row.tagNames) names.add(name.trim().toLowerCase());
-    }
-    return { unique: names.size, rowsWithTags };
-  }, [parsedRows]);
+  };
 
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="flex max-h-[min(90vh,720px)] flex-col gap-0 overflow-hidden border-border/80 bg-popover p-0 text-popover-foreground sm:max-w-2xl">
-        <div className="shrink-0 space-y-4 border-b border-border/80 px-6 pt-6 pb-5">
-          <DialogHeader className="gap-1.5">
-            <DialogTitle className="text-lg text-popover-foreground">
-              {t('title')}
-            </DialogTitle>
-            <DialogDescription className="leading-relaxed text-muted-foreground"
-              dangerouslySetInnerHTML={{
-                __html: t.markup('desc', {
-                  phoneCode: (chunks) => `<code class="rounded bg-muted px-1 py-0.5 text-[11px] text-muted-foreground">${chunks}</code>`,
-                  nameCode: (chunks) => `<code class="rounded bg-muted px-1 py-0.5 text-[11px] text-muted-foreground">${chunks}</code>`,
-                  emailCode: (chunks) => `<code class="rounded bg-muted px-1 py-0.5 text-[11px] text-muted-foreground">${chunks}</code>`,
-                  companyCode: (chunks) => `<code class="rounded bg-muted px-1 py-0.5 text-[11px] text-muted-foreground">${chunks}</code>`,
-                  tagsCode: (chunks) => `<code class="rounded bg-muted px-1 py-0.5 text-[11px] text-muted-foreground">${chunks}</code>`,
-                })
-              }}
-            />
-          </DialogHeader>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-3xl max-h-[88vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>{t('title')}</DialogTitle>
+          <DialogDescription>{t('description')}</DialogDescription>
+        </DialogHeader>
 
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => fileInputRef.current?.click()}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ')
-                fileInputRef.current?.click();
-            }}
-            className={cn(
-              'group flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed p-5 transition-all',
-              file
-                ? 'border-primary/35 bg-primary/[0.04]'
-                : 'hover:border-primary/40 border-border/80 bg-background/40 hover:bg-background/70'
-            )}
-          >
-            {file ? (
-              <>
-                <div className="bg-primary/15 ring-primary/25 flex size-10 items-center justify-center rounded-lg ring-1">
-                  <FileText className="text-primary size-5" />
-                </div>
-                <p
-                  className="max-w-full truncate px-2 text-sm font-medium text-popover-foreground"
-                  title={file.name}
-                >
-                  {truncateFilename(file.name)}
+        {summary ? (
+          <div className="space-y-4 py-2">
+            <div className="flex items-start gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-4">
+              <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-500" />
+              <div className="space-y-1 text-sm">
+                <p className="font-medium text-foreground">
+                  {t('summaryHeading')}
                 </p>
-                <span className="rounded-full bg-muted px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                  {t('rowsReady', { count: parsedRows.length })}
-                </span>
-              </>
-            ) : (
-              <>
-                <div className="flex size-10 items-center justify-center rounded-lg bg-muted/80 ring-1 ring-border/80 transition-colors group-hover:bg-muted">
-                  <Upload className="size-5 text-muted-foreground group-hover:text-foreground" />
-                </div>
-                <p className="text-sm text-muted-foreground">
-                  {t('uploadDropzone')}
+                <p className="text-muted-foreground">
+                  {t('summaryCounts', {
+                    imported: summary.importedCount,
+                    updated: summary.updatedCount,
+                    skipped: summary.skippedCount,
+                  })}
                 </p>
-                <p className="text-[11px] text-muted-foreground">
-                  {t('uploadHint')}
-                </p>
-              </>
-            )}
-          </div>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".csv,text/csv"
-            onChange={handleFileChange}
-            className="hidden"
-          />
-        </div>
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-          {preview.length > 0 && !result && (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-[11px] font-semibold tracking-[0.14em] text-muted-foreground uppercase">
-                  {t('preview', { count: preview.length })}
-                </p>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {tagStats.rowsWithTags > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-md bg-muted/90 px-2 py-0.5 text-[11px] text-muted-foreground">
-                      <Tag className="text-primary/80 size-3" />
-                      {t('previewTags', { tags: tagStats.unique, contacts: tagStats.rowsWithTags })}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className="overflow-hidden rounded-xl border border-border ring-1 ring-border/50">
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[32rem] text-xs">
-                    <thead>
-                      <tr className="border-b border-border bg-background/60">
-                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
-                          {t('columns.phone')}
-                        </th>
-                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
-                          {t('columns.name')}
-                        </th>
-                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
-                          {t('columns.email')}
-                        </th>
-                        {previewHasCompany && (
-                          <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
-                            {t('columns.company')}
-                          </th>
-                        )}
-                        {previewHasTags && (
-                          <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
-                            {t('columns.tags')}
-                          </th>
-                        )}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border/70">
-                      {preview.map((row, i) => (
-                        <tr
-                          key={i}
-                          className="bg-popover/40 transition-colors hover:bg-muted/30"
-                        >
-                          <td className="px-3 py-2 whitespace-nowrap text-muted-foreground">
-                            <PreviewCell
-                              value={row.phone}
-                              mono
-                              maxWidth="max-w-[7.5rem]"
-                            />
-                          </td>
-                          <td className="px-3 py-2 text-popover-foreground">
-                            <PreviewCell
-                              value={row.name || '—'}
-                              maxWidth="max-w-[8.5rem]"
-                            />
-                          </td>
-                          <td className="px-3 py-2 text-muted-foreground">
-                            <PreviewCell
-                              value={row.email || '—'}
-                              maxWidth="max-w-[10rem]"
-                            />
-                          </td>
-                          {previewHasCompany && (
-                            <td className="px-3 py-2 text-muted-foreground">
-                              <PreviewCell
-                                value={row.company || '—'}
-                                maxWidth="max-w-[7rem]"
-                              />
-                            </td>
-                          )}
-                          {previewHasTags && (
-                            <td className="px-3 py-2 align-top">
-                              <ImportPreviewTags
-                                tagNames={row.tagNames}
-                                tagColorByKey={tagColorByKey}
-                              />
-                            </td>
-                          )}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {parsedRows.length > PREVIEW_LIMIT && (
-                <p className="text-center text-[11px] text-muted-foreground">
-                  {t('moreRows', { count: parsedRows.length - PREVIEW_LIMIT })}
-                </p>
-              )}
-            </div>
-          )}
-
-          {result && (
-            <div className="rounded-xl border border-border bg-background/50 p-4">
-              <p className="text-sm font-medium text-popover-foreground">{t('importComplete')}</p>
-              <div className="mt-3 flex flex-wrap gap-3">
-                {result.imported > 0 && (
-                  <div className="text-primary flex items-center gap-1.5 text-sm">
-                    <CheckCircle className="size-4 shrink-0" />
-                    {t('resultImported', { count: result.imported })}
-                  </div>
-                )}
-                {result.tagsAssigned > 0 && (
-                  <div className="flex items-center gap-1.5 text-sm text-cyan-400">
-                    <CheckCircle className="size-4 shrink-0" />
-                    {t('resultTags', { count: result.tagsAssigned })}
-                  </div>
-                )}
-                {result.skipped > 0 && (
-                  <div className="flex items-center gap-1.5 text-sm text-amber-400">
-                    <AlertTriangle className="size-4 shrink-0" />
-                    {t('resultSkipped', { count: result.skipped })}
-                  </div>
-                )}
-                {result.invalidPhone > 0 && (
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-1.5 text-sm text-amber-400">
-                      <AlertTriangle className="size-4 shrink-0" />
-                      {t('resultInvalidPhone', { count: result.invalidPhone })}
-                    </div>
-                    <p className="pl-[1.375rem] text-xs text-muted-foreground">
-                      {t('invalidPhoneHint')}
-                    </p>
-                  </div>
-                )}
-                {result.failed > 0 && (
-                  <div className="flex items-center gap-1.5 text-sm text-red-400">
-                    <XCircle className="size-4 shrink-0" />
-                    {t('resultFailed', { count: result.failed })}
-                  </div>
-                )}
-              </div>
-
-              {result.failedDetails.length > 0 && (
-                <div className="mt-3 space-y-1 border-t border-border/80 pt-3">
-                  <p className="text-[11px] font-semibold tracking-[0.14em] text-muted-foreground uppercase">
-                    {t('failedRowsHeading')}
+                {summary.ignoredNewCustomFields.length > 0 && (
+                  <p className="text-xs text-amber-600 dark:text-amber-400">
+                    {t('summaryIgnoredNewFields', {
+                      fields: summary.ignoredNewCustomFields.join(', '),
+                    })}
                   </p>
-                  <ul className="max-h-32 space-y-1 overflow-y-auto text-xs">
-                    {result.failedDetails.map((row, i) => (
-                      <li
-                        key={i}
-                        className="flex items-baseline gap-2 text-muted-foreground"
-                      >
-                        <span className="shrink-0 font-mono text-popover-foreground">
-                          {row.name ? `${row.name} (${row.phone})` : row.phone}
-                        </span>
-                        <span className="truncate">{row.reason}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+                )}
+              </div>
             </div>
-          )}
-        </div>
-
-        <DialogFooter className="mt-0 shrink-0 gap-2 border-t border-border/80 bg-background/50 px-6 py-4 sm:justify-end">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => handleOpenChange(false)}
-            className="border-border text-muted-foreground hover:bg-muted"
-          >
-            {result ? t('close') : t('cancel')}
-          </Button>
-          {!result && (
-            <Button
-              type="button"
-              disabled={parsedRows.length === 0 || importing}
-              onClick={handleImport}
-              className="bg-primary hover:bg-primary/90 text-primary-foreground"
+            <DialogFooter>
+              <Button onClick={() => onOpenChange(false)}>{t('done')}</Button>
+            </DialogFooter>
+          </div>
+        ) : !fileName ? (
+          <div className="space-y-4 py-2">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragging(false);
+                const file = e.dataTransfer.files?.[0];
+                if (file) handleFile(file);
+              }}
+              onClick={() => fileInputRef.current?.click()}
+              className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-10 text-center transition-colors ${
+                dragging
+                  ? 'border-primary bg-primary/5'
+                  : 'border-border hover:border-primary/50 hover:bg-muted/30'
+              }`}
             >
-              {importing && <Loader2 className="size-4 animate-spin" />}
-              {parsedRows.length > 0 ? t('importBtn', { count: parsedRows.length }) : t('importBtn', { count: 0 })}
-            </Button>
-          )}
-        </DialogFooter>
+              <Upload className="mb-3 h-8 w-8 text-muted-foreground" />
+              <p className="text-sm font-medium text-foreground">
+                {t('dropzoneTitle')}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t('dropzoneHint')}
+              </p>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) handleFile(file);
+                }}
+              />
+            </div>
+
+            {loadingFields && (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {t('loadingCustomFields')}
+              </div>
+            )}
+
+            <DialogFooter>
+              <Button variant="outline" onClick={() => onOpenChange(false)}>
+                {t('cancel')}
+              </Button>
+            </DialogFooter>
+          </div>
+        ) : (
+          <div className="space-y-5">
+            {/* File header bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2">
+              <div className="flex items-center gap-2 text-sm">
+                <FileSpreadsheet className="h-4 w-4 text-primary" />
+                <span className="font-medium">{fileName}</span>
+                <span className="text-xs text-muted-foreground">
+                  {t('rowCount', { count: rawRows.length })}
+                </span>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={resetFileState}
+                disabled={importing}
+              >
+                {t('changeFile')}
+              </Button>
+            </div>
+
+            {/* Phone warning */}
+            {!hasPhoneMapping && (
+              <div className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{t('phoneRequiredWarning')}</span>
+              </div>
+            )}
+
+            {/* Column mapping table */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                  {t('columnMappingTitle')}
+                </Label>
+                {!canEditSettings && (
+                  <span className="text-[11px] text-muted-foreground">
+                    {t('createNewCustomFieldAdminHint')}
+                  </span>
+                )}
+              </div>
+
+              <div className="rounded-lg border overflow-hidden">
+                <Table>
+                  <TableHeader>
+                    <TableRow className="hover:bg-transparent">
+                      <TableHead className="w-1/4">{t('csvColumnHeader')}</TableHead>
+                      <TableHead className="w-1/4">{t('sampleValueHeader')}</TableHead>
+                      <TableHead>{t('mapToHeader')}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {headers.map((header, idx) => {
+                      const target = mappings[idx] ?? { kind: 'ignore' };
+                      const sample = sampleValueForColumn(idx);
+
+                      return (
+                        <TableRow key={`${header}-${idx}`} className="hover:bg-transparent">
+                          <TableCell className="font-medium text-xs">
+                            {header}
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground max-w-[160px] truncate">
+                            {sample || <span className="italic">-</span>}
+                          </TableCell>
+                          <TableCell className="space-y-1.5">
+                            <Select
+                              value={targetToSelectValue(target)}
+                              onValueChange={(val) => {
+                                if (!val) return;
+                                updateMappingAt(
+                                  idx,
+                                  selectValueToTarget(val, header)
+                                );
+                              }}
+                            >
+                              <SelectTrigger className="w-full h-8 text-xs">
+                                <SelectValue>
+                                  {describeMapping(target)}
+                                </SelectValue>
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="ignore">
+                                  {t('skipColumn')}
+                                </SelectItem>
+                                <SelectSeparator />
+                                <SelectGroup>
+                                  <SelectLabel>{t('standardGroupLabel')}</SelectLabel>
+                                  <SelectItem value="std:phone">
+                                    {t('standardFields.phone')}
+                                  </SelectItem>
+                                  <SelectItem value="std:name">
+                                    {t('standardFields.name')}
+                                  </SelectItem>
+                                  <SelectItem value="std:email">
+                                    {t('standardFields.email')}
+                                  </SelectItem>
+                                  <SelectItem value="std:company">
+                                    {t('standardFields.company')}
+                                  </SelectItem>
+                                  <SelectItem value="std:tags">
+                                    {t('standardFields.tags')}
+                                  </SelectItem>
+                                </SelectGroup>
+                                {customFields.length > 0 && (
+                                  <>
+                                    <SelectSeparator />
+                                    <SelectGroup>
+                                      <SelectLabel>
+                                        {t('existingCustomGroupLabel')}
+                                      </SelectLabel>
+                                      {customFields.map((cf) => (
+                                        <SelectItem
+                                          key={cf.id}
+                                          value={`cf:${cf.id}`}
+                                        >
+                                          {cf.field_name}
+                                        </SelectItem>
+                                      ))}
+                                    </SelectGroup>
+                                  </>
+                                )}
+                                <SelectSeparator />
+                                <SelectItem
+                                  value="new_custom"
+                                  disabled={!canEditSettings}
+                                >
+                                  {canEditSettings
+                                    ? t('createNewCustomFieldOption')
+                                    : t('createNewCustomFieldAdminOnly')}
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+
+                            {target.kind === 'custom_new' && (
+                              <Input
+                                value={target.fieldName}
+                                onChange={(e) =>
+                                  updateMappingAt(idx, {
+                                    kind: 'custom_new',
+                                    fieldName: e.target.value,
+                                  })
+                                }
+                                placeholder={t('newCustomFieldNamePlaceholder')}
+                                className="h-7 text-xs"
+                              />
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+
+            {/* Duplicate handling selector */}
+            <div className="space-y-2 rounded-lg border bg-muted/20 p-3">
+              <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                {t('duplicateHandlingLabel')}
+              </Label>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {(
+                  [
+                    {
+                      value: 'skip',
+                      title: t('dupSkipTitle'),
+                      hint: t('dupSkipHint'),
+                    },
+                    {
+                      value: 'fill_empty',
+                      title: t('dupFillTitle'),
+                      hint: t('dupFillHint'),
+                    },
+                    {
+                      value: 'overwrite',
+                      title: t('dupOverwriteTitle'),
+                      hint: t('dupOverwriteHint'),
+                    },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setDuplicateMode(opt.value)}
+                    className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                      duplicateMode === opt.value
+                        ? 'border-primary bg-primary/10 text-foreground'
+                        : 'border-border bg-card text-muted-foreground hover:bg-muted/40'
+                    }`}
+                  >
+                    <div className="font-medium text-foreground">
+                      {opt.title}
+                    </div>
+                    <div className="mt-0.5 text-[11px] opacity-80">
+                      {opt.hint}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Live sample preview */}
+            {previewColumns.length > 0 && previewRows.length > 0 && (
+              <div className="space-y-2">
+                <Label className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                  {t('previewTitle', { count: previewRows.length })}
+                </Label>
+                <div className="rounded-lg border overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="hover:bg-transparent">
+                        {previewColumns.map((col) => (
+                          <TableHead key={col.key} className="text-xs whitespace-nowrap">
+                            {col.label}
+                          </TableHead>
+                        ))}
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {previewRows.map((row) => (
+                        <TableRow key={row.rowNumber} className="hover:bg-transparent">
+                          {previewColumns.map((col) => {
+                            const val = col.getValue(row);
+                            return (
+                              <TableCell
+                                key={`${row.rowNumber}-${col.key}`}
+                                className="text-xs max-w-[180px] truncate"
+                              >
+                                {val || (
+                                  <span className="text-muted-foreground">-</span>
+                                )}
+                              </TableCell>
+                            );
+                          })}
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {t('readyRowsSummary', {
+                    valid: validMappedRows.length,
+                    total: mappedRows.length,
+                  })}
+                </p>
+              </div>
+            )}
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onOpenChange(false)}
+                disabled={importing}
+              >
+                {t('cancel')}
+              </Button>
+              <Button
+                type="button"
+                onClick={handleImport}
+                disabled={
+                  importing || !hasPhoneMapping || validMappedRows.length === 0
+                }
+              >
+                {importing && (
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                )}
+                {t('importButton', { count: validMappedRows.length })}
+              </Button>
+            </DialogFooter>
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   );
