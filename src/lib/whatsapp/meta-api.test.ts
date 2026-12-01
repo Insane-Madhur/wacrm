@@ -267,3 +267,79 @@ describe("sendInteractiveList — validation", () => {
     });
   });
 });
+
+import { MetaApiError, sendTemplateMessage } from "./meta-api";
+
+describe("sendTemplateMessage — response validation", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns messageId when HTTP 200 has a valid messages[0].id", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ messages: [{ id: "wamid.OK123" }] }), {
+          status: 200,
+        }),
+      ),
+    );
+
+    const res = await sendTemplateMessage({
+      phoneNumberId: "pn-1",
+      accessToken: "tok",
+      to: "15551234567",
+      templateName: "promo",
+    });
+
+    expect(res).toEqual({ messageId: "wamid.OK123" });
+  });
+
+  it("throws MetaApiError when HTTP 200 carries an error envelope", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 130429,
+              message: "Throughput limit hit",
+            },
+          }),
+          { status: 200 },
+        ),
+      ),
+    );
+
+    await expect(
+      sendTemplateMessage({
+        phoneNumberId: "pn-1",
+        accessToken: "tok",
+        to: "15551234567",
+        templateName: "promo",
+      }),
+    ).rejects.toMatchObject({
+      name: "MetaApiError",
+      code: 130429,
+      message: "Throughput limit hit",
+    });
+  });
+
+  it("throws MetaApiError when HTTP 200 omits messages[0].id", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ messages: [{}] }), { status: 200 }),
+      ),
+    );
+
+    await expect(
+      sendTemplateMessage({
+        phoneNumberId: "pn-1",
+        accessToken: "tok",
+        to: "15551234567",
+        templateName: "promo",
+      }),
+    ).rejects.toBeInstanceOf(MetaApiError);
+  });
+});

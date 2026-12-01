@@ -423,28 +423,38 @@ async function handleStatusUpdate(
   // Meta's reason for a failed send (#535). Only read on `failed`; a
   // later non-failed status for the same wamid leaves the error
   // columns alone rather than clearing them, so the reason survives.
-  const failure =
-    status.status === 'failed' && status.errors?.[0]
-      ? {
-          code: status.errors[0].code,
-          title: status.errors[0].title,
-          details: status.errors[0].error_data?.details ?? null,
-        }
-      : null
+  const rawError = status.status === 'failed' ? status.errors?.[0] : undefined
+  const messageFailure = rawError
+    ? {
+        code: rawError.code,
+        title: rawError.title,
+        details: rawError.error_data?.details ?? rawError.message ?? null,
+      }
+    : null
+  const broadcastFailure = rawError
+    ? {
+        code: rawError.code,
+        title: rawError.title,
+        message: rawError.message ?? null,
+        details: rawError.error_data?.details ?? null,
+      }
+    : null
 
-  if (failure) {
+  if (messageFailure) {
     console.warn(
-      `WhatsApp message ${status.id} failed: [${failure.code}] ${failure.title}` +
-        (failure.details ? ` — ${failure.details}` : '')
+      `WhatsApp message ${status.id} failed: [${messageFailure.code}] ${messageFailure.title}` +
+        (messageFailure.details ? ` — ${messageFailure.details}` : '')
     )
   }
+
+  const statusAtIso = metaTimestampToIso(status.timestamp)
 
   const advancedMessages = accountId
     ? await applyMessageStatus(supabaseAdmin(), accountId, {
         wamid: status.id,
         status: status.status,
-        failure,
-        statusAt: metaTimestampToIso(status.timestamp),
+        failure: messageFailure,
+        statusAt: statusAtIso,
       })
     : []
 
@@ -457,10 +467,11 @@ async function handleStatusUpdate(
   //    broadcast_recipients re-derives the parent broadcast's
   //    sent/delivered/read/failed counts automatically.
   await applyBroadcastRecipientStatus(supabaseAdmin(), {
+    accountId,
     whatsappMessageId: status.id,
     status: status.status,
-    occurredAt: new Date(parseInt(status.timestamp) * 1000).toISOString(),
-    failure,
+    occurredAt: statusAtIso ?? new Date().toISOString(),
+    failure: broadcastFailure,
   })
 
   // 3) Webhook fan-out for messages we store (inbox / API sends).

@@ -121,6 +121,10 @@ export interface Contact {
   avatar_url?: string;
   created_at: string;
   updated_at: string;
+  /** Contact deliverability flag updated by WhatsApp status webhooks (migration 060). */
+  deliverability_status?: 'valid' | 'undeliverable' | 'ecosystem_throttled';
+  deliverability_error_code?: number | null;
+  deliverability_updated_at?: string | null;
   /** Hydrated by queries that embed `contact_tags(tags(*))` (e.g. the
    *  Inbox conversation list, for tag filtering). Absent otherwise. */
   tags?: Tag[];
@@ -456,13 +460,17 @@ export interface BroadcastRecipient {
   delivered_at?: string;
   read_at?: string;
   replied_at?: string;
-  error_message?: string;
+  error_message?: string | null;
+  /** Structured Meta error fields (migration 060). */
+  error_code?: number | null;
+  error_title?: string | null;
+  error_details?: string | null;
   /**
    * Meta's message id, persisted when the broadcast send succeeds so
    * the webhook can mirror status updates back onto the recipient row.
    * Added in migration 003.
    */
-  whatsapp_message_id?: string;
+  whatsapp_message_id?: string | null;
   /**
    * Positional body values for this recipient's template send
    * ({{1}}, {{2}}, …), frozen when the broadcast was planned so a

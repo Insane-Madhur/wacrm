@@ -41,8 +41,36 @@ import {
   getBroadcastStatus,
   getRecipientStatus,
 } from '@/lib/broadcast-status';
+import {
+  classifyBroadcastFailure,
+  isRetryableFailedRecipient,
+  type BroadcastFailureCategory,
+} from '@/lib/broadcast-retry';
 import { isBroadcastDeliveryInFlight } from '@/lib/whatsapp/broadcast-delivery-lease';
 import { useTranslations } from 'next-intl';
+
+const FAILURE_CATEGORIES: readonly BroadcastFailureCategory[] = [
+  'rate_limit',
+  'undeliverable',
+  'ecosystem_health',
+  'experiment',
+  'other',
+];
+
+type FailureFilterKey = `failure:${BroadcastFailureCategory}`;
+type RecipientTableFilter = RecipientStatus | 'all' | 'retryable_failed' | FailureFilterKey;
+
+const DETAIL_POLL_INTERVAL_MS = 5_000;
+
+function formatRecipientError(recipient: BroadcastRecipient): string | null {
+  const msg = recipient.error_message?.trim() ?? '';
+  const code = recipient.error_code;
+  if (typeof code === 'number') {
+    if (msg.startsWith(`[${code}]`)) return msg;
+    return msg ? `[${code}] ${msg}` : `[${code}]`;
+  }
+  return msg || null;
+}
 
 interface StatCardProps {
   label: string;
@@ -158,14 +186,12 @@ export default function BroadcastDetailPage() {
   const [recipients, setRecipients] = useState<BroadcastRecipient[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<RecipientStatus | 'all'>(
-    'all',
-  );
+  const [statusFilter, setStatusFilter] = useState<RecipientTableFilter>('all');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deliveryInFlight, setDeliveryInFlight] = useState(false);
   const [resumingScope, setResumingScope] = useState<
-    'pending' | 'failed' | null
+    'pending' | 'retryable_failed' | null
   >(null);
 
   const fetchData = useCallback(async () => {
@@ -203,13 +229,47 @@ export default function BroadcastDetailPage() {
     fetchData();
   }, [fetchData]);
 
-  const filteredRecipients = useMemo(
-    () =>
-      statusFilter === 'all'
-        ? recipients
-        : recipients.filter((r) => r.status === statusFilter),
-    [recipients, statusFilter],
-  );
+  const shouldPoll = broadcast?.status === 'sending' || deliveryInFlight;
+  useEffect(() => {
+    if (!shouldPoll) return;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (!timer) timer = setInterval(fetchData, DETAIL_POLL_INTERVAL_MS);
+    };
+    const stop = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') stop();
+      else {
+        fetchData();
+        start();
+      }
+    };
+    if (document.visibilityState === 'visible') start();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [shouldPoll, fetchData]);
+
+  const filteredRecipients = useMemo(() => {
+    if (statusFilter === 'all') return recipients;
+    if (statusFilter === 'retryable_failed') {
+      return recipients.filter((r) => isRetryableFailedRecipient(r));
+    }
+    if (statusFilter.startsWith('failure:')) {
+      const category = statusFilter.slice('failure:'.length) as BroadcastFailureCategory;
+      return recipients.filter(
+        (r) => r.status === 'failed' && classifyBroadcastFailure(r) === category,
+      );
+    }
+    return recipients.filter((r) => r.status === statusFilter);
+  }, [recipients, statusFilter]);
 
   function handleExport() {
     if (!broadcast) return;
@@ -229,7 +289,7 @@ export default function BroadcastDetailPage() {
       r.sent_at ?? '',
       r.delivered_at ?? '',
       r.read_at ?? '',
-      r.error_message ?? '',
+      formatRecipientError(r) ?? '',
     ]);
     const csv = toCsv([header, ...rows]);
     const safeName = broadcast.name.replace(/[^a-z0-9-_]+/gi, '-').toLowerCase();
@@ -239,12 +299,11 @@ export default function BroadcastDetailPage() {
   /**
    * Hand the leftovers to the server (issue #472).
    *
-   * The wizard's send loop lives in the tab that started the campaign,
-   * so navigating away strands the rest as 'pending' with the broadcast
-   * stuck 'sending'. This is the recovery, and the same call retries
-   * failed recipients.
+   * `pending` resumes unsent rows; `retryable_failed` re-queues only
+   * rate-limited (130429) or wamid-less failures while strictly skipping
+   * permanent errors (131026, 131049, 130472) and delivered/read rows.
    */
-  async function handleResume(scope: 'pending' | 'failed') {
+  async function handleResume(scope: 'pending' | 'retryable_failed') {
     setResumingScope(scope);
     try {
       const res = await fetch(`/api/whatsapp/broadcast/${broadcastId}/resume`, {
@@ -326,19 +385,77 @@ export default function BroadcastDetailPage() {
 
   const status = getBroadcastStatus(broadcast.status);
 
-  const pendingCount = recipients.filter((r) => r.status === 'pending').length;
-  const retryableCount = recipients.filter((r) => r.status === 'failed').length;
+  const hasLoadedRecipients = recipients.length > 0;
+  let pendingCount = 0;
+  let sentOnlyCount = 0;
+  let deliveredOnlyCount = 0;
+  let readOnlyCount = 0;
+  let repliedCount = 0;
+  let failedCount = 0;
+  let retryableFailedCount = 0;
+  const failureBreakdown: Record<BroadcastFailureCategory, number> = {
+    rate_limit: 0,
+    undeliverable: 0,
+    ecosystem_health: 0,
+    experiment: 0,
+    other: 0,
+  };
+
+  for (const r of recipients) {
+    if (r.status === 'pending') pendingCount++;
+    else if (r.status === 'sent') sentOnlyCount++;
+    else if (r.status === 'delivered') deliveredOnlyCount++;
+    else if (r.status === 'read') readOnlyCount++;
+    else if (r.status === 'replied') repliedCount++;
+    else if (r.status === 'failed') {
+      failedCount++;
+      failureBreakdown[classifyBroadcastFailure(r)]++;
+      if (isRetryableFailedRecipient(r)) retryableFailedCount++;
+    }
+  }
+
+  const totalRecipients = hasLoadedRecipients
+    ? recipients.length
+    : broadcast.total_recipients;
+  const readCount = hasLoadedRecipients
+    ? readOnlyCount + repliedCount
+    : broadcast.read_count;
+  const deliveredCount = hasLoadedRecipients
+    ? deliveredOnlyCount + readCount
+    : broadcast.delivered_count;
+  const sentCount = hasLoadedRecipients
+    ? sentOnlyCount + deliveredCount
+    : broadcast.sent_count;
+  const displayRepliedCount = hasLoadedRecipients
+    ? repliedCount
+    : broadcast.replied_count;
+  const displayFailedCount = hasLoadedRecipients
+    ? failedCount
+    : broadcast.failed_count;
+  const permanentFailedCount = Math.max(0, failedCount - retryableFailedCount);
+
   // A campaign whose tab went away sits in 'sending' with recipients
   // still pending and nothing left to move them. Name that state rather
   // than leaving a permanently pulsing "sending" badge.
   const isStalled = broadcast.status === 'sending' && pendingCount > 0;
 
   const funnelSteps: FunnelStep[] = [
-    { label: t('stats.sent'), value: broadcast.sent_count, color: 'bg-primary' },
-    { label: t('stats.delivered'), value: broadcast.delivered_count, color: 'bg-teal-500' },
-    { label: t('stats.read'), value: broadcast.read_count, color: 'bg-blue-500' },
-    { label: t('stats.replied'), value: broadcast.replied_count, color: 'bg-indigo-500' },
+    { label: t('stats.sent'), value: sentCount, color: 'bg-primary' },
+    { label: t('stats.delivered'), value: deliveredCount, color: 'bg-teal-500' },
+    { label: t('stats.read'), value: readCount, color: 'bg-blue-500' },
+    { label: t('stats.replied'), value: displayRepliedCount, color: 'bg-indigo-500' },
   ];
+
+  const activeFilterLabel =
+    statusFilter === 'all'
+      ? t('allStatuses')
+      : statusFilter === 'retryable_failed'
+        ? t('retryableFailedFilter')
+        : statusFilter.startsWith('failure:')
+          ? t(
+              `failureCategories.${statusFilter.slice('failure:'.length) as BroadcastFailureCategory}`,
+            )
+          : tStatus(getRecipientStatus(statusFilter).label);
 
   return (
     <div className="space-y-6">
@@ -416,9 +533,8 @@ export default function BroadcastDetailPage() {
         )}
       </div>
 
-      {/* Resume / retry (issue #472). Only rendered when there is
-          actually something outstanding. */}
-      {!deliveryInFlight && (pendingCount > 0 || retryableCount > 0) && (
+      {/* Resume / smart retry (issue #472). Only retries rate-limited or wamid-less failures. */}
+      {!deliveryInFlight && (pendingCount > 0 || retryableFailedCount > 0) && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
           <div className="text-sm">
             <p className="font-medium text-foreground">
@@ -427,7 +543,10 @@ export default function BroadcastDetailPage() {
             <p className="mt-0.5 text-muted-foreground">
               {isStalled
                 ? t('resumeStalledHint', { count: pendingCount })
-                : t('resumeHint', { count: retryableCount })}
+                : t('resumeHintRetryable', {
+                    retryable: retryableFailedCount,
+                    permanent: permanentFailedCount,
+                  })}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -445,23 +564,32 @@ export default function BroadcastDetailPage() {
                 {t('resumePending', { count: pendingCount })}
               </Button>
             )}
-            {retryableCount > 0 && (
+            {retryableFailedCount > 0 && (
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => handleResume('failed')}
+                onClick={() => handleResume('retryable_failed')}
                 disabled={resumingScope !== null}
-                className="border-border text-muted-foreground hover:bg-muted"
+                className="border-border text-foreground hover:bg-muted"
               >
-                {resumingScope === 'failed' ? (
+                {resumingScope === 'retryable_failed' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <RotateCcw className="h-3.5 w-3.5" />
                 )}
-                {t('retryFailed', { count: retryableCount })}
+                {t('retryFailedRetryableOnly', { count: retryableFailedCount })}
               </Button>
             )}
           </div>
+        </div>
+      )}
+
+      {!deliveryInFlight && pendingCount === 0 && retryableFailedCount === 0 && failedCount > 0 && (
+        <div className="rounded-xl border border-border bg-card p-4 text-sm">
+          <p className="font-medium text-foreground">{t('permanentFailuresOnlyTitle')}</p>
+          <p className="mt-0.5 text-muted-foreground">
+            {t('permanentFailuresOnlyHint', { count: failedCount })}
+          </p>
         </div>
       )}
 
@@ -469,47 +597,84 @@ export default function BroadcastDetailPage() {
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <StatCard
           label={t('stats.totalRecipients')}
-          value={broadcast.total_recipients}
-          total={broadcast.total_recipients}
+          value={totalRecipients}
+          total={totalRecipients}
           icon={<Users className="h-4 w-4" />}
           color="bg-muted text-muted-foreground"
         />
         <StatCard
           label={t('stats.sent')}
-          value={broadcast.sent_count}
-          total={broadcast.total_recipients}
+          value={sentCount}
+          total={totalRecipients}
           icon={<Send className="h-4 w-4" />}
           color="bg-primary/10 text-primary"
         />
         <StatCard
           label={t('stats.delivered')}
-          value={broadcast.delivered_count}
-          total={broadcast.total_recipients}
+          value={deliveredCount}
+          total={totalRecipients}
           icon={<CheckCheck className="h-4 w-4" />}
           color="bg-teal-500/10 text-teal-400"
         />
         <StatCard
           label={t('stats.read')}
-          value={broadcast.read_count}
-          total={broadcast.total_recipients}
+          value={readCount}
+          total={totalRecipients}
           icon={<Eye className="h-4 w-4" />}
           color="bg-blue-500/10 text-blue-400"
         />
         <StatCard
           label={t('stats.replied')}
-          value={broadcast.replied_count}
-          total={broadcast.total_recipients}
+          value={displayRepliedCount}
+          total={totalRecipients}
           icon={<MessageCircle className="h-4 w-4" />}
           color="bg-indigo-500/10 text-indigo-400"
         />
         <StatCard
           label={t('stats.failed')}
-          value={broadcast.failed_count}
-          total={broadcast.total_recipients}
+          value={displayFailedCount}
+          total={totalRecipients}
           icon={<AlertCircle className="h-4 w-4" />}
           color="bg-red-500/10 text-red-400"
         />
       </div>
+
+      {/* Failure Reasons Breakdown */}
+      {displayFailedCount > 0 && (
+        <div className="rounded-xl border border-border bg-card p-4">
+          <h3 className="mb-3 text-sm font-medium text-foreground">
+            {t('failureBreakdownTitle')}
+          </h3>
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+            {FAILURE_CATEGORIES.map((category) => {
+              const count = failureBreakdown[category];
+              const filterKey: FailureFilterKey = `failure:${category}`;
+              const isSelected = statusFilter === filterKey;
+              return (
+                <button
+                  key={category}
+                  type="button"
+                  onClick={() =>
+                    setStatusFilter(isSelected ? 'all' : filterKey)
+                  }
+                  className={`rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                    isSelected
+                      ? 'border-primary bg-primary/10'
+                      : 'border-border bg-muted/40 hover:bg-muted'
+                  }`}
+                >
+                  <p className="text-lg font-semibold tabular-nums text-foreground">
+                    {count.toLocaleString()}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {t(`failureCategories.${category}`)}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <FunnelChart steps={funnelSteps} />
 
@@ -533,9 +698,7 @@ export default function BroadcastDetailPage() {
                 }
               >
                 <Filter className="h-3.5 w-3.5" />
-                {statusFilter === 'all'
-                  ? t('allStatuses')
-                  : tStatus(getRecipientStatus(statusFilter).label)}
+                {activeFilterLabel}
                 <ChevronDown className="h-3 w-3" />
               </DropdownMenuTrigger>
               <DropdownMenuContent className="border-border bg-popover">
@@ -546,6 +709,16 @@ export default function BroadcastDetailPage() {
                   }
                 >
                   {t('allStatuses')}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onClick={() => setStatusFilter('retryable_failed')}
+                  className={
+                    statusFilter === 'retryable_failed'
+                      ? 'text-primary'
+                      : 'text-popover-foreground'
+                  }
+                >
+                  {t('retryableFailedFilter')}
                 </DropdownMenuItem>
                 {RECIPIENT_STATUSES.map((s) => (
                   <DropdownMenuItem
@@ -560,6 +733,23 @@ export default function BroadcastDetailPage() {
                     {tStatus(getRecipientStatus(s).label)}
                   </DropdownMenuItem>
                 ))}
+                {failedCount > 0 &&
+                  FAILURE_CATEGORIES.map((category) => {
+                    const key: FailureFilterKey = `failure:${category}`;
+                    return (
+                      <DropdownMenuItem
+                        key={key}
+                        onClick={() => setStatusFilter(key)}
+                        className={
+                          statusFilter === key
+                            ? 'text-primary'
+                            : 'text-popover-foreground'
+                        }
+                      >
+                        {t(`failureCategories.${category}`)}
+                      </DropdownMenuItem>
+                    );
+                  })}
               </DropdownMenuContent>
             </DropdownMenu>
 
@@ -601,6 +791,7 @@ export default function BroadcastDetailPage() {
               <TableBody>
                 {filteredRecipients.map((recipient) => {
                   const rStatus = getRecipientStatus(recipient.status);
+                  const errorDisplay = formatRecipientError(recipient);
                   return (
                     <TableRow key={recipient.id} className="border-border">
                       <TableCell className="font-medium text-foreground">
@@ -631,8 +822,11 @@ export default function BroadcastDetailPage() {
                           ? new Date(recipient.read_at).toLocaleString()
                           : '-'}
                       </TableCell>
-                      <TableCell className="max-w-xs truncate text-xs text-red-400">
-                        {recipient.error_message ?? '-'}
+                      <TableCell
+                        className="max-w-xs truncate text-xs text-red-400"
+                        title={errorDisplay ?? undefined}
+                      >
+                        {errorDisplay ?? '-'}
                       </TableCell>
                     </TableRow>
                   );

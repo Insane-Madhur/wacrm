@@ -18,13 +18,25 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-import { sendTemplateMessage } from '@/lib/whatsapp/meta-api';
+import {
+  sendTemplateMessage,
+  type SendTemplateMessageArgs,
+} from '@/lib/whatsapp/meta-api';
 import { decrypt } from '@/lib/whatsapp/encryption';
 import {
   parseInternationalPhone,
   phoneVariants,
   isRecipientNotAllowedError,
 } from '@/lib/whatsapp/phone-utils';
+import {
+  extractMetaErrorInfo,
+  isPermanentMetaError,
+  isRateLimitMetaError,
+  META_RATE_LIMIT_MAX_ATTEMPTS,
+  metaRateLimitBackoffMs,
+  runPacedBroadcastQueue,
+  type PacedQueueOptions,
+} from '@/lib/broadcast-retry';
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body';
 import type { MessageTemplate } from '@/types';
 import { findOrCreateContact } from '@/lib/api/v1/contacts';
@@ -263,57 +275,178 @@ export async function createBroadcast(
  * here — only the terminal `status` — otherwise a manual value would
  * race and clobber the trigger-maintained counts.
  */
-export async function deliverBroadcast(
-  db: SupabaseClient,
-  plan: BroadcastPlan
-): Promise<void> {
-  for (const recipient of plan.planned) {
-    const variants = phoneVariants(recipient.phone);
-    let sentMessageId: string | null = null;
-    let lastError: string | null = null;
+export interface TemplateSendAttemptResult {
+  ok: boolean;
+  messageId: string | null;
+  errorCode: number | null;
+  errorTitle: string | null;
+  errorDetails: string | null;
+  errorMessage: string | null;
+}
 
-    for (const variant of variants) {
+export interface DeliverBroadcastOptions {
+  queue?: PacedQueueOptions;
+  maxRateLimitAttempts?: number;
+}
+
+const defaultSleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Send a template message with phone-variant fallback (131030) and
+ * exponential backoff on Meta rate limits (HTTP 429 / error code 130429).
+ * Permanent failures (131026, 131049, 130472) are never retried.
+ */
+export async function sendTemplateWithRetry(
+  args: Omit<SendTemplateMessageArgs, 'to'> & { to: string },
+  options: {
+    sleep?: (ms: number) => Promise<unknown>;
+    maxRateLimitAttempts?: number;
+  } = {}
+): Promise<TemplateSendAttemptResult> {
+  const sleep = options.sleep ?? defaultSleep;
+  const maxAttempts =
+    options.maxRateLimitAttempts ?? META_RATE_LIMIT_MAX_ATTEMPTS;
+  const variants = phoneVariants(args.to);
+
+  let lastCode: number | null = null;
+  let lastTitle: string | null = null;
+  let lastDetails: string | null = null;
+  let lastMessage: string | null = null;
+
+  for (const variant of variants) {
+    let tryNextVariant = false;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const result = await sendTemplateMessage({
+          ...args,
+          to: variant,
+        });
+        const wamid =
+          typeof result?.messageId === 'string' ? result.messageId.trim() : '';
+        if (wamid.length > 0) {
+          return {
+            ok: true,
+            messageId: wamid,
+            errorCode: null,
+            errorTitle: null,
+            errorDetails: null,
+            errorMessage: null,
+          };
+        }
+        lastCode = null;
+        lastTitle = null;
+        lastDetails = null;
+        lastMessage = 'Meta API did not return a valid message id (wamid)';
+        break;
+      } catch (error) {
+        const info = extractMetaErrorInfo(error);
+        const fullMessage =
+          info.details && !info.message.includes(info.details)
+            ? `${info.message}: ${info.details}`
+            : info.message;
+
+        lastCode = info.code;
+        lastTitle = info.title;
+        lastDetails = info.details;
+        lastMessage = fullMessage;
+
+        if (isPermanentMetaError(info.code)) {
+          return {
+            ok: false,
+            messageId: null,
+            errorCode: lastCode,
+            errorTitle: lastTitle,
+            errorDetails: lastDetails,
+            errorMessage: lastMessage,
+          };
+        }
+
+        if (isRateLimitMetaError(error) && attempt < maxAttempts) {
+          await sleep(metaRateLimitBackoffMs(attempt));
+          continue;
+        }
+
+        if (isRecipientNotAllowedError(info.message)) {
+          tryNextVariant = true;
+        }
+        break;
+      }
+    }
+
+    if (!tryNextVariant) break;
+  }
+
+  return {
+    ok: false,
+    messageId: null,
+    errorCode: lastCode,
+    errorTitle: lastTitle,
+    errorDetails: lastDetails,
+    errorMessage: lastMessage || 'Unknown error',
+  };
+}
+
+/**
+ * Fan out a {@link BroadcastPlan}: send each recipient's template via a
+ * paced batch queue (10-12 msgs/sec) with 429/130429 backoff and stamp
+ * its `broadcast_recipients` row. Best-effort per recipient — one failure
+ * never aborts the rest. Designed to run inside `after()`.
+ */
+export async function deliverBroadcast(
+  db: SupabaseClient,
+  plan: BroadcastPlan,
+  options: DeliverBroadcastOptions = {}
+): Promise<void> {
+  await runPacedBroadcastQueue(
+    plan.planned,
+    async (recipient) => {
+      const res = await sendTemplateWithRetry(
+        {
           phoneNumberId: plan.phoneNumberId,
           accessToken: plan.accessToken,
-          to: variant,
+          to: recipient.phone,
           templateName: plan.templateName,
           language: plan.templateLanguage,
           template: plan.templateRow ?? undefined,
           params: recipient.params,
-        });
-        sentMessageId = result.messageId;
-        lastError = null;
-        break;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unknown error';
-        lastError = message;
-        // Only a "recipient not allowed" error is worth another variant.
-        if (!isRecipientNotAllowedError(message)) break;
-      }
-    }
+        },
+        {
+          sleep: options.queue?.sleep,
+          maxRateLimitAttempts: options.maxRateLimitAttempts,
+        }
+      );
 
-    if (sentMessageId) {
-      await db
-        .from('broadcast_recipients')
-        .update({
-          status: 'sent',
-          sent_at: new Date().toISOString(),
-          whatsapp_message_id: sentMessageId,
-          error_message: null,
-        })
-        .eq('id', recipient.recipientRowId);
-    } else {
-      await db
-        .from('broadcast_recipients')
-        .update({
-          status: 'failed',
-          error_message: lastError || 'Unknown error',
-        })
-        .eq('id', recipient.recipientRowId);
-    }
-  }
+      if (res.ok && res.messageId) {
+        await db
+          .from('broadcast_recipients')
+          .update({
+            status: 'sent',
+            sent_at: new Date().toISOString(),
+            whatsapp_message_id: res.messageId,
+            error_code: null,
+            error_title: null,
+            error_details: null,
+            error_message: null,
+          })
+          .eq('id', recipient.recipientRowId);
+      } else {
+        await db
+          .from('broadcast_recipients')
+          .update({
+            status: 'failed',
+            whatsapp_message_id: null,
+            error_code: res.errorCode,
+            error_title: res.errorTitle,
+            error_details: res.errorDetails,
+            error_message: res.errorMessage || 'Unknown error',
+          })
+          .eq('id', recipient.recipientRowId);
+      }
+    },
+    options.queue
+  );
 
   await finalizeBroadcastStatus(db, plan.broadcastId);
 }

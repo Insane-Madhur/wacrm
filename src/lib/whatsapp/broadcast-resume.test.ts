@@ -514,4 +514,99 @@ describe('planBroadcastResume', () => {
     );
     expect(plan.templateRow?.language).toBe('en');
   });
+
+  it('scopes retryable_failed to rate-limit (130429) or wamid-less failures and excludes permanent errors', async () => {
+    const writes: PlanWrites = {};
+    const { plan, remaining } = await planBroadcastResume(
+      planDb(
+        {
+          broadcast: BROADCAST,
+          config: CONFIG,
+          recipients: [
+            {
+              id: 'r-rate-limit',
+              status: 'failed',
+              error_code: 130429,
+              error_message: 'Throughput limit hit',
+              whatsapp_message_id: null,
+              template_params: ['A'],
+              contact: { phone: '+15550000001' },
+            },
+            {
+              id: 'r-no-wamid',
+              status: 'failed',
+              error_code: null,
+              error_message: 'Network timeout',
+              whatsapp_message_id: null,
+              template_params: ['B'],
+              contact: { phone: '+15550000002' },
+            },
+            {
+              id: 'r-undeliverable',
+              status: 'failed',
+              error_code: 131026,
+              error_message: '[131026] Undeliverable',
+              whatsapp_message_id: 'wamid.1',
+              template_params: ['C'],
+              contact: { phone: '+15550000003' },
+            },
+            {
+              id: 'r-ecosystem',
+              status: 'failed',
+              error_code: 131049,
+              error_message: '[131049] Ecosystem limit',
+              whatsapp_message_id: 'wamid.2',
+              template_params: ['D'],
+              contact: { phone: '+15550000004' },
+            },
+            {
+              id: 'r-experiment',
+              status: 'failed',
+              error_code: 130472,
+              error_message: '[130472] Experiment',
+              whatsapp_message_id: 'wamid.3',
+              template_params: ['E'],
+              contact: { phone: '+15550000005' },
+            },
+          ],
+        },
+        writes,
+      ),
+      'acct-1',
+      'bc-1',
+      'retryable_failed',
+    );
+
+    expect(writes.statusFilter).toEqual(['failed']);
+    expect(plan.planned.map((p) => p.recipientRowId)).toEqual([
+      'r-rate-limit',
+      'r-no-wamid',
+    ]);
+    expect(remaining).toBe(0);
+  });
+
+  it('throws nothing_to_resume when retryable_failed sees only permanent failures', async () => {
+    await expect(
+      planBroadcastResume(
+        planDb({
+          broadcast: BROADCAST,
+          config: CONFIG,
+          recipients: [
+            {
+              id: 'r-perm',
+              status: 'failed',
+              error_code: 131026,
+              error_message: '[131026] Undeliverable',
+              whatsapp_message_id: 'wamid.1',
+              template_params: [],
+              contact: { phone: '+15550000001' },
+            },
+          ],
+        }),
+        'acct-1',
+        'bc-1',
+        'retryable_failed',
+      ),
+    ).rejects.toMatchObject({ code: 'nothing_to_resume' });
+  });
 });

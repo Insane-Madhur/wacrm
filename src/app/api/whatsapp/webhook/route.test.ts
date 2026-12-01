@@ -40,9 +40,11 @@ const h = vi.hoisted(() => ({
     contactUpdates: [] as Record<string, unknown>[],
     whatsappConfigLookups: [] as { columns: string; value: unknown }[],
     /** broadcast_recipients row the status webhook targets. */
-    broadcastRecipient: null as { id: string; status: string } | null,
+    broadcastRecipient: null as { id: string; status: string; contact_id?: string | null } | null,
     /** Patches applied to that broadcast_recipients row. */
     recipientUpdates: [] as Record<string, unknown>[],
+    /** Parked early statuses in pending_broadcast_statuses. */
+    parkedBroadcastStatuses: [] as Record<string, unknown>[],
   },
 }))
 
@@ -110,18 +112,27 @@ vi.mock('@supabase/supabase-js', () => ({
               }),
             }),
           }
-        case 'broadcast_recipients':
+        case 'broadcast_recipients': {
           return {
-            select: () => ({
-              eq: () => ({
-                eq: () => ({
-                  order: () => ({
-                    limit: () =>
-                      Promise.resolve({ data: [], error: null }),
+            select: () => {
+              let eqCount = 0
+              const chain: Record<string, unknown> = {
+                eq: () => {
+                  eqCount++
+                  return chain
+                },
+                order: () => chain,
+                limit: () =>
+                  Promise.resolve({
+                    data:
+                      eqCount === 1 && h.state.broadcastRecipient
+                        ? [{ id: h.state.broadcastRecipient.id }]
+                        : [],
+                    error: null,
                   }),
-                }),
-              }),
-            }),
+              }
+              return chain
+            },
             update: (patch: Record<string, unknown>) => ({
               eq: () => ({
                 in: (_column: string, allowed: string[]) => ({
@@ -130,7 +141,9 @@ vi.mock('@supabase/supabase-js', () => ({
                     const matches = !!row && allowed.includes(row.status)
                     if (matches) h.state.recipientUpdates.push(patch)
                     return Promise.resolve({
-                      data: matches ? [{ id: row!.id }] : [],
+                      data: matches
+                        ? [{ id: row!.id, contact_id: row!.contact_id ?? null }]
+                        : [],
                       error: null,
                     })
                   },
@@ -138,10 +151,22 @@ vi.mock('@supabase/supabase-js', () => ({
               }),
             }),
           }
+        }
+        case 'pending_broadcast_statuses':
+          return {
+            upsert: (row: Record<string, unknown>) => {
+              h.state.parkedBroadcastStatuses.push(row)
+              return Promise.resolve({ error: null })
+            },
+            delete: () => ({
+              lt: () => Promise.resolve({ error: null }),
+            }),
+          }
         case 'contacts':
           // Three chains land here, all from findOrCreateContact:
           //   findContactByWaUserId: select('*').eq().eq().maybeSingle()
           //   identity backfill:     update().eq().select().maybeSingle()
+          //   deliverability:        update().in()
           //   create:                insert().select().single()
           return {
             select: () => ({
@@ -164,6 +189,7 @@ vi.mock('@supabase/supabase-js', () => ({
                       Promise.resolve({ data: null, error: null }),
                   }),
                 }),
+                in: () => Promise.resolve({ error: null }),
               }
             },
             insert: (row: Record<string, unknown>) => {
@@ -381,6 +407,7 @@ beforeEach(() => {
   h.state.whatsappConfigLookups = []
   h.state.broadcastRecipient = null
   h.state.recipientUpdates = []
+  h.state.parkedBroadcastStatuses = []
   mockFindExistingContact.mockResolvedValue({
     id: 'contact-1',
     name: 'Ada',
@@ -1036,6 +1063,80 @@ describe('status webhook: failed statuses keep Meta\'s reason (#535)', () => {
       status: 'delivered',
     })
     expect(h.state.recipientUpdates).toHaveLength(0)
+  })
+
+  it('stores error_code, error_title, and flags contact ecosystem_throttled on 131049', async () => {
+    h.state.broadcastRecipient = { id: 'rec-1', status: 'sent', contact_id: 'contact-1' }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await runStatusWebhook(FAILED_STATUS)
+    } finally {
+      warn.mockRestore()
+    }
+
+    expect(h.state.recipientUpdates[0]).toMatchObject({
+      status: 'failed',
+      error_code: 131049,
+      error_title: FAILED_STATUS.errors[0].title,
+    })
+    expect(h.state.contactUpdates).toContainEqual(
+      expect.objectContaining({
+        deliverability_status: 'ecosystem_throttled',
+        deliverability_error_code: 131049,
+      }),
+    )
+  })
+
+  it('flags contact undeliverable on 131026 and preserves errors[0].message when error_data is absent', async () => {
+    h.state.broadcastRecipient = { id: 'rec-2', status: 'sent', contact_id: 'contact-2' }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await runStatusWebhook({
+        id: 'wamid.OUT2',
+        status: 'failed',
+        timestamp: '1700000200',
+        recipient_id: '15551230001',
+        errors: [
+          {
+            code: 131026,
+            title: 'Message undeliverable',
+            message: 'Recipient phone number is not a WhatsApp user',
+          },
+        ],
+      })
+    } finally {
+      warn.mockRestore()
+    }
+
+    expect(h.state.recipientUpdates[0]).toMatchObject({
+      status: 'failed',
+      error_code: 131026,
+      error_title: 'Message undeliverable',
+      error_details: 'Recipient phone number is not a WhatsApp user',
+    })
+    expect(h.state.contactUpdates).toContainEqual(
+      expect.objectContaining({
+        deliverability_status: 'undeliverable',
+        deliverability_error_code: 131026,
+      }),
+    )
+  })
+
+  it('parks an early broadcast status when whatsapp_message_id is not yet stamped', async () => {
+    h.state.broadcastRecipient = null
+    await runStatusWebhook({
+      id: 'wamid.EARLY',
+      status: 'delivered',
+      timestamp: '1700000300',
+      recipient_id: '15551230000',
+    })
+
+    expect(h.state.parkedBroadcastStatuses).toHaveLength(1)
+    expect(h.state.parkedBroadcastStatuses[0]).toMatchObject({
+      account_id: 'acc-1',
+      wamid: 'wamid.EARLY',
+      status: 'delivered',
+    })
   })
 })
 

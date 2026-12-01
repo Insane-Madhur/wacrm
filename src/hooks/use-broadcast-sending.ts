@@ -107,6 +107,9 @@ interface BroadcastApiResult {
   status: 'sent' | 'failed';
   whatsapp_message_id?: string;
   error?: string;
+  error_code?: number | null;
+  error_title?: string | null;
+  error_details?: string | null;
 }
 
 /** contactId → (customFieldId → value). */
@@ -533,19 +536,28 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
                 .from('broadcast_recipients')
                 .update({
                   status: 'failed',
+                  whatsapp_message_id: null,
                   error_message: t('noPhoneOnContact'),
                 })
                 .eq('id', recipient.id);
               continue;
             }
 
-            if (result.status === 'sent') {
+            const validWamid =
+              typeof result.whatsapp_message_id === 'string'
+                ? result.whatsapp_message_id.trim()
+                : '';
+
+            if (result.status === 'sent' && validWamid.length > 0) {
               await supabase
                 .from('broadcast_recipients')
                 .update({
                   status: 'sent',
                   sent_at: new Date().toISOString(),
-                  whatsapp_message_id: result.whatsapp_message_id ?? null,
+                  whatsapp_message_id: validWamid,
+                  error_code: null,
+                  error_title: null,
+                  error_details: null,
                   error_message: null,
                 })
                 .eq('id', recipient.id);
@@ -555,6 +567,10 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
                 .from('broadcast_recipients')
                 .update({
                   status: 'failed',
+                  whatsapp_message_id: null,
+                  error_code: result.error_code ?? null,
+                  error_title: result.error_title ?? null,
+                  error_details: result.error_details ?? null,
                   error_message: result.error ?? t('unknownError'),
                 })
                 .eq('id', recipient.id);
@@ -571,6 +587,7 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
               .from('broadcast_recipients')
               .update({
                 status: 'failed',
+                whatsapp_message_id: null,
                 error_message: err instanceof Error ? err.message : t('unknownError'),
               })
               .eq('id', recipient.id);
@@ -588,10 +605,17 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
 
       // ── Step 5: Finalize status ───────────────────────────────────
       // Aggregate counts are maintained by the DB trigger (migration
-      // 003); we only flip the final status here.
+      // 003); we only flip the final status here. Query current failed
+      // count so async webhook failures replayed mid-send are accounted for.
       setProgress(95);
       if (!interruption) {
-        const finalStatus = failedCount === totalRecipients ? 'failed' : 'sent';
+        const { count: dbFailedCount } = await supabase
+          .from('broadcast_recipients')
+          .select('id', { count: 'exact', head: true })
+          .eq('broadcast_id', broadcast.id)
+          .eq('status', 'failed');
+        const effectiveFailed = dbFailedCount ?? failedCount;
+        const finalStatus = effectiveFailed >= totalRecipients ? 'failed' : 'sent';
         const finalize = supabase
           .from('broadcasts')
           .update({ status: finalStatus, delivery_lease_until: null })

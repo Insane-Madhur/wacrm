@@ -293,3 +293,204 @@ describe('finalizeBroadcastStatus', () => {
     expect(writes.update?.status).toBe('sent');
   });
 });
+
+import { deliverBroadcast, sendTemplateWithRetry } from './broadcast-core';
+import { MetaApiError } from './meta-api';
+
+describe('sendTemplateWithRetry & deliverBroadcast', () => {
+  it('retries 130429 / HTTP 429 with backoff and succeeds once Meta accepts', async () => {
+    let calls = 0;
+    const sleeps: number[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        calls++;
+        if (calls < 3) {
+          return new Response(
+            JSON.stringify({
+              error: { code: 130429, message: 'Throughput limit hit' },
+            }),
+            { status: 429 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ messages: [{ id: 'wamid.RETRY_OK' }] }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    try {
+      const res = await sendTemplateWithRetry(
+        {
+          phoneNumberId: 'pn-1',
+          accessToken: 'tok',
+          to: '15551234567',
+          templateName: 'promo',
+          language: 'en_US',
+        },
+        {
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.messageId).toBe('wamid.RETRY_OK');
+      expect(calls).toBe(3);
+      expect(sleeps).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does NOT retry permanent errors (131026, 131049, 130472)', async () => {
+    for (const code of [131026, 131049, 130472]) {
+      let calls = 0;
+      const sleeps: number[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => {
+          calls++;
+          return new Response(
+            JSON.stringify({
+              error: { code, message: `Permanent error ${code}` },
+            }),
+            { status: 400 },
+          );
+        }),
+      );
+
+      try {
+        const res = await sendTemplateWithRetry(
+          {
+            phoneNumberId: 'pn-1',
+            accessToken: 'tok',
+            to: '15551234567',
+            templateName: 'promo',
+          },
+          {
+            sleep: async (ms) => {
+              sleeps.push(ms);
+            },
+          },
+        );
+
+        expect(res.ok).toBe(false);
+        expect(res.messageId).toBeNull();
+        expect(res.errorCode).toBe(code);
+        expect(calls).toBe(1);
+        expect(sleeps).toHaveLength(0);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  it('paces batches and marks sent only when wamid is returned, otherwise failed with error_code', async () => {
+    const recipientUpdates: { id: string; patch: Record<string, unknown> }[] = [];
+    const sleeps: number[] = [];
+    let fakeNow = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as { to: string };
+        if (body.to === '15550000002') {
+          return new Response(
+            JSON.stringify({
+              error: { code: 131026, message: 'Message Undeliverable' },
+            }),
+            { status: 400 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ messages: [{ id: `wamid.${body.to}` }] }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const mockDb = {
+      from(table: string) {
+        let targetId = '';
+        let statusQuery: string | null = null;
+        const b: Record<string, unknown> = {
+          update: (patch: Record<string, unknown>) => ({
+            eq: (_col: string, val: string) => {
+              if (table === 'broadcast_recipients') {
+                targetId = val;
+                recipientUpdates.push({ id: targetId, patch });
+              }
+              return Promise.resolve({ error: null });
+            },
+          }),
+          select: () => b,
+          eq: (col: string, val: unknown) => {
+            if (col === 'status') statusQuery = val as string;
+            return b;
+          },
+          then: (resolve: (r: { count: number; error: null }) => unknown) =>
+            resolve({
+              count: statusQuery === 'pending' ? 0 : statusQuery === 'failed' ? 1 : 3,
+              error: null,
+            }),
+        };
+        return b;
+      },
+    } as unknown as SupabaseClient;
+
+    try {
+      await deliverBroadcast(
+        mockDb,
+        {
+          broadcastId: 'bc-1',
+          templateName: 'promo',
+          templateLanguage: 'en_US',
+          phoneNumberId: 'pn-1',
+          accessToken: 'tok',
+          templateRow: null,
+          rejected: 0,
+          planned: [
+            { recipientRowId: 'r1', phone: '15550000001', params: [] },
+            { recipientRowId: 'r2', phone: '15550000002', params: [] },
+            { recipientRowId: 'r3', phone: '15550000003', params: [] },
+          ],
+        },
+        {
+          queue: {
+            batchSize: 2,
+            batchIntervalMs: 1000,
+            now: () => fakeNow,
+            sleep: async (ms) => {
+              sleeps.push(ms);
+              fakeNow += ms;
+            },
+          },
+        },
+      );
+
+      expect(sleeps).toEqual([1000]);
+      const byId = new Map(recipientUpdates.map((u) => [u.id, u.patch]));
+      expect(byId.get('r1')).toMatchObject({
+        status: 'sent',
+        whatsapp_message_id: 'wamid.15550000001',
+        error_code: null,
+      });
+      expect(byId.get('r2')).toMatchObject({
+        status: 'failed',
+        whatsapp_message_id: null,
+        error_code: 131026,
+      });
+      expect(byId.get('r3')).toMatchObject({
+        status: 'sent',
+        whatsapp_message_id: 'wamid.15550000003',
+      });
+      // Ensure MetaApiError import stays referenced cleanly
+      expect(MetaApiError).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

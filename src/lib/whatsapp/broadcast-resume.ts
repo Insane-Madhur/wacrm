@@ -20,17 +20,19 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import { BroadcastError, type BroadcastPlan } from '@/lib/whatsapp/broadcast-core';
 import { DELIVERY_LOCK_STALE_MS } from '@/lib/whatsapp/broadcast-delivery-lease';
+import { isRetryableFailedRecipient } from '@/lib/broadcast-retry';
 import { chunk } from '@/lib/supabase/paged-query';
 import { decrypt } from '@/lib/whatsapp/encryption';
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body';
 import { sanitizePhoneForMeta, isValidE164 } from '@/lib/whatsapp/phone-utils';
 
 /** Which recipients a resume pass picks up. */
-export type ResumeScope = 'pending' | 'failed' | 'all';
+export type ResumeScope = 'pending' | 'failed' | 'retryable_failed' | 'all';
 
 export const RESUME_SCOPES: readonly ResumeScope[] = [
   'pending',
   'failed',
+  'retryable_failed',
   'all',
 ];
 
@@ -48,7 +50,7 @@ export const RESUME_MAX_SCAN_PAGES = 25;
 
 function scopeStatuses(scope: ResumeScope): string[] {
   if (scope === 'pending') return ['pending'];
-  if (scope === 'failed') return ['failed'];
+  if (scope === 'failed' || scope === 'retryable_failed') return ['failed'];
   return ['pending', 'failed'];
 }
 
@@ -115,7 +117,11 @@ export interface ResumePlan {
 
 interface RecipientRow {
   id: string;
+  status?: string;
   template_params: unknown;
+  error_code?: number | null;
+  error_message?: string | null;
+  whatsapp_message_id?: string | null;
   contact: { phone?: string | null } | { phone?: string | null }[] | null;
 }
 
@@ -171,7 +177,10 @@ export async function planBroadcastResume(
       error: recError,
     } = await db
       .from('broadcast_recipients')
-      .select('id, template_params, contact:contacts(phone)', { count: 'exact' })
+      .select(
+        'id, status, template_params, error_code, error_message, whatsapp_message_id, contact:contacts(phone)',
+        { count: 'exact' }
+      )
       .eq('broadcast_id', broadcastId)
       .in('status', statuses)
       // Oldest first, so repeated capped passes chew through the backlog
@@ -193,6 +202,17 @@ export async function planBroadcastResume(
     // it failed now: leaving it 'pending' would keep the broadcast in
     // 'sending' forever, which is the very symptom being fixed.
     for (const row of rows) {
+      if (
+        scope === 'retryable_failed' &&
+        !isRetryableFailedRecipient({
+          status: row.status ?? 'failed',
+          error_code: row.error_code ?? null,
+          error_message: row.error_message ?? null,
+          whatsapp_message_id: row.whatsapp_message_id ?? null,
+        })
+      ) {
+        continue;
+      }
       const sanitized = sanitizePhoneForMeta(contactPhone(row) ?? '');
       if (isValidE164(sanitized)) sendable.push(row);
       else unsendable.push(row.id);
@@ -218,9 +238,11 @@ export async function planBroadcastResume(
   if (slice.length === 0 && remaining === 0) {
     throw new BroadcastError(
       'nothing_to_resume',
-      scope === 'failed'
-        ? 'This broadcast has no failed recipients to retry'
-        : 'This broadcast has no recipients left to send',
+      scope === 'retryable_failed'
+        ? 'This broadcast has no retryable failed recipients'
+        : scope === 'failed'
+          ? 'This broadcast has no failed recipients to retry'
+          : 'This broadcast has no recipients left to send',
       400
     );
   }

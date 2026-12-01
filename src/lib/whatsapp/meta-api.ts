@@ -116,6 +116,41 @@ async function throwMetaError(response: Response, fallback: string): Promise<nev
   throw await readMetaError(response, fallback)
 }
 
+/**
+ * Parse a POST /{phone_number_id}/messages response and verify it
+ * carries a valid `messages[0].id` (`wamid`) without an `error` envelope.
+ */
+async function parseMetaSendResponse(response: Response): Promise<MetaSendResult> {
+  if (!response.ok) {
+    await throwMetaError(response, `Meta API error: ${response.status}`)
+  }
+
+  const data = (await response.json().catch(() => null)) as
+    | (MetaErrorResponse & { messages?: Array<{ id?: unknown }> })
+    | null
+
+  if (data?.error) {
+    const err = data.error
+    throw new MetaApiError(err.message || `Meta API error: ${response.status}`, {
+      code: typeof err.code === 'number' ? err.code : null,
+      subcode: typeof err.error_subcode === 'number' ? err.error_subcode : null,
+      type: err.type ?? null,
+      fbtraceId: err.fbtrace_id ?? null,
+      httpStatus: response.status,
+      details: err.error_data?.details ?? null,
+    })
+  }
+
+  const wamid = data?.messages?.[0]?.id
+  if (typeof wamid !== 'string' || wamid.trim().length === 0) {
+    throw new MetaApiError('Meta API response did not include a valid message id (wamid)', {
+      httpStatus: response.status,
+    })
+  }
+
+  return { messageId: wamid }
+}
+
 // ============================================================
 // Phone number / account
 // ============================================================
@@ -413,11 +448,7 @@ export async function sendTextMessage(
     },
     body: JSON.stringify(body),
   })
-  if (!response.ok) {
-    await throwMetaError(response, `Meta API error: ${response.status}`)
-  }
-  const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return parseMetaSendResponse(response)
 }
 
 export type MediaKind = 'image' | 'video' | 'document' | 'audio'
@@ -478,11 +509,7 @@ export async function sendMediaMessage(
     },
     body: JSON.stringify(body),
   })
-  if (!response.ok) {
-    await throwMetaError(response, `Meta API error: ${response.status}`)
-  }
-  const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return parseMetaSendResponse(response)
 }
 
 import type { MessageTemplate } from '@/types'
@@ -595,11 +622,7 @@ export async function sendTemplateMessage(
     },
     body: JSON.stringify(body),
   })
-  if (!response.ok) {
-    await throwMetaError(response, `Meta API error: ${response.status}`)
-  }
-  const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return parseMetaSendResponse(response)
 }
 
 // ============================================================
@@ -854,11 +877,7 @@ export async function sendReactionMessage(
       reaction: { message_id: targetMessageId, emoji },
     }),
   })
-  if (!response.ok) {
-    await throwMetaError(response, `Meta API error: ${response.status}`)
-  }
-  const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return parseMetaSendResponse(response)
 }
 
 // ============================================================
@@ -1032,11 +1051,7 @@ export async function sendInteractiveButtons(
     },
     body: JSON.stringify(body),
   })
-  if (!response.ok) {
-    await throwMetaError(response, `Meta API error: ${response.status}`)
-  }
-  const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return parseMetaSendResponse(response)
 }
 
 export interface InteractiveListRow {
@@ -1163,11 +1178,7 @@ export async function sendInteractiveList(
     },
     body: JSON.stringify(body),
   })
-  if (!response.ok) {
-    await throwMetaError(response, `Meta API error: ${response.status}`)
-  }
-  const data = await response.json()
-  return { messageId: data.messages[0].id }
+  return parseMetaSendResponse(response)
 }
 
 function validateInteractiveBody(bodyText: string): void {

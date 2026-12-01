@@ -9,6 +9,7 @@ import {
 
 interface FakeRow {
   id: string;
+  contact_id?: string | null;
   status: string;
   sent_at: string | null;
   whatsapp_message_id?: string;
@@ -16,15 +17,44 @@ interface FakeRow {
 
 function makeDb(rows: FakeRow[], options: { failUpdate?: boolean } = {}) {
   const updates: { filters: Record<string, unknown>; allowed: string[]; patch: Record<string, unknown> }[] = [];
+  const contactUpdates: { ids: unknown; patch: Record<string, unknown> }[] = [];
+  const parkedStatuses: Record<string, unknown>[] = [];
   const latestQuery: Record<string, unknown> = {};
   const db = {
     from(table: string) {
+      if (table === 'contacts') {
+        return {
+          update: (patch: Record<string, unknown>) => ({
+            in: (_col: string, ids: unknown) => {
+              contactUpdates.push({ ids, patch });
+              return Promise.resolve({ error: null });
+            },
+          }),
+        };
+      }
+      if (table === 'pending_broadcast_statuses') {
+        return {
+          upsert: (row: Record<string, unknown>) => {
+            parkedStatuses.push(row);
+            return Promise.resolve({ error: null });
+          },
+          delete: () => ({
+            lt: () => Promise.resolve({ error: null }),
+          }),
+        };
+      }
       expect(table).toBe('broadcast_recipients');
       return {
         select: (columns: string) => {
           latestQuery.columns = columns;
+          let singleEqCol: string | null = null;
+          let singleEqVal: unknown = null;
+          let eqCount = 0;
           const chain = {
             eq: (column: string, value: unknown) => {
+              eqCount++;
+              singleEqCol = column;
+              singleEqVal = value;
               latestQuery[column] = value;
               return chain;
             },
@@ -32,8 +62,15 @@ function makeDb(rows: FakeRow[], options: { failUpdate?: boolean } = {}) {
               latestQuery.order = [column, opts.ascending];
               return chain;
             },
-            limit: (n: number) =>
-              Promise.resolve({ data: rows.slice(0, n), error: null }),
+            limit: (n: number) => {
+              if (eqCount === 1 && singleEqCol === 'whatsapp_message_id') {
+                const matched = rows.filter(
+                  (r) => r.whatsapp_message_id === singleEqVal
+                );
+                return Promise.resolve({ data: matched.slice(0, n), error: null });
+              }
+              return Promise.resolve({ data: rows.slice(0, n), error: null });
+            },
           };
           return chain;
         },
@@ -52,7 +89,7 @@ function makeDb(rows: FakeRow[], options: { failUpdate?: boolean } = {}) {
                 );
                 for (const r of matched) r.status = String(patch.status);
                 return Promise.resolve({
-                  data: matched.map((r) => ({ id: r.id })),
+                  data: matched.map((r) => ({ id: r.id, contact_id: r.contact_id ?? null })),
                   error: null,
                 });
               },
@@ -62,7 +99,7 @@ function makeDb(rows: FakeRow[], options: { failUpdate?: boolean } = {}) {
       };
     },
   } as unknown as SupabaseClient;
-  return { db, updates, latestQuery };
+  return { db, updates, contactUpdates, parkedStatuses, latestQuery };
 }
 
 const NOW = new Date('2026-10-16T12:00:00.000Z');
@@ -88,15 +125,16 @@ describe('applyBroadcastRecipientStatus', () => {
 
   it('is a no-op when a concurrent webhook already advanced the row', async () => {
     const rows = [{ id: 'r1', status: 'sent', sent_at: null, whatsapp_message_id: 'wamid.1' }];
-    const { db } = makeDb(rows);
+    const { db, parkedStatuses } = makeDb(rows);
     await applyBroadcastRecipientStatus(db, event('read'));
     await expect(applyBroadcastRecipientStatus(db, event('delivered'))).resolves.toBe('skipped');
     expect(rows[0].status).toBe('read');
+    expect(parkedStatuses).toHaveLength(0);
   });
 
   it('refuses failed once the recipient was delivered', async () => {
     const rows = [{ id: 'r1', status: 'delivered', sent_at: null, whatsapp_message_id: 'wamid.1' }];
-    const { db, updates } = makeDb(rows);
+    const { db, updates, parkedStatuses } = makeDb(rows);
     await expect(
       applyBroadcastRecipientStatus(db, {
         ...event('failed'),
@@ -106,6 +144,76 @@ describe('applyBroadcastRecipientStatus', () => {
     expect(updates[0].allowed).toEqual(['pending', 'sent']);
     expect(updates[0].patch.error_message).toBe('[131049] Blocked: ecosystem');
     expect(rows[0].status).toBe('delivered');
+    expect(parkedStatuses).toHaveLength(0);
+  });
+
+  it('stores structured failure fields and updates contact deliverability on 131026 and 131049', async () => {
+    const rows = [
+      { id: 'r1', contact_id: 'c1', status: 'sent', sent_at: null, whatsapp_message_id: 'wamid.1' },
+      { id: 'r2', contact_id: 'c2', status: 'sent', sent_at: null, whatsapp_message_id: 'wamid.2' },
+    ];
+    const { db, updates, contactUpdates } = makeDb(rows);
+
+    await expect(
+      applyBroadcastRecipientStatus(db, {
+        whatsappMessageId: 'wamid.1',
+        status: 'failed',
+        occurredAt: '2026-10-16T11:00:00.000Z',
+        failure: { code: 131026, title: 'Message Undeliverable', message: 'Not on WhatsApp', details: null },
+      })
+    ).resolves.toBe('updated');
+
+    await expect(
+      applyBroadcastRecipientStatus(db, {
+        whatsappMessageId: 'wamid.2',
+        status: 'failed',
+        occurredAt: '2026-10-16T11:00:00.000Z',
+        failure: { code: 131049, title: 'Ecosystem limit', details: 'Healthy ecosystem' },
+      })
+    ).resolves.toBe('updated');
+
+    expect(updates[0].patch).toMatchObject({
+      status: 'failed',
+      error_code: 131026,
+      error_title: 'Message Undeliverable',
+      error_details: 'Not on WhatsApp',
+      error_message: '[131026] Message Undeliverable: Not on WhatsApp',
+    });
+    expect(contactUpdates).toEqual([
+      {
+        ids: ['c1'],
+        patch: expect.objectContaining({
+          deliverability_status: 'undeliverable',
+          deliverability_error_code: 131026,
+        }),
+      },
+      {
+        ids: ['c2'],
+        patch: expect.objectContaining({
+          deliverability_status: 'ecosystem_throttled',
+          deliverability_error_code: 131049,
+        }),
+      },
+    ]);
+  });
+
+  it('parks an early webhook in pending_broadcast_statuses when wamid is not stamped yet', async () => {
+    const { db, parkedStatuses } = makeDb([]);
+    await expect(
+      applyBroadcastRecipientStatus(db, {
+        accountId: 'acc-1',
+        whatsappMessageId: 'wamid.UNKNOWN',
+        status: 'delivered',
+        occurredAt: '2026-10-16T11:00:00.000Z',
+        failure: null,
+      })
+    ).resolves.toBe('skipped');
+    expect(parkedStatuses).toHaveLength(1);
+    expect(parkedStatuses[0]).toMatchObject({
+      account_id: 'acc-1',
+      wamid: 'wamid.UNKNOWN',
+      status: 'delivered',
+    });
   });
 
   it('skips unknown statuses without touching the database', async () => {

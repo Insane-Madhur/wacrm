@@ -163,6 +163,32 @@ BEGIN
     RAISE EXCEPTION 'anon can execute dashboard_overview — migration 059 grants are wrong';
   END IF;
 
+  IF (
+    SELECT COUNT(*) FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'broadcast_recipients'
+      AND column_name IN ('error_code', 'error_title', 'error_details')
+  ) <> 3 THEN
+    RAISE EXCEPTION
+      'broadcast_recipients.error_code/error_title/error_details are missing — migration 060 did not apply';
+  END IF;
+
+  IF (
+    SELECT COUNT(*) FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'contacts'
+      AND column_name IN ('deliverability_status', 'deliverability_error_code', 'deliverability_updated_at')
+  ) <> 3 THEN
+    RAISE EXCEPTION
+      'contacts deliverability columns are missing — migration 060 did not apply';
+  END IF;
+
+  IF to_regclass('public.pending_broadcast_statuses') IS NULL THEN
+    RAISE EXCEPTION 'public.pending_broadcast_statuses is missing — migration 060 did not apply';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'apply_pending_broadcast_statuses') THEN
+    RAISE EXCEPTION 'apply_pending_broadcast_statuses trigger is missing — migration 060 did not apply';
+  END IF;
+
   RAISE NOTICE 'schema verification passed';
 END
 $$;
