@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { isUuid } from '@/lib/api/v1/pagination';
-import { contactSearchFilter, sanitizeContactSearch } from '@/lib/contacts/search-filter';
+import { resolveFilteredContactIds } from '@/lib/contacts/list-query';
 import { addContactTagAndDispatch } from '@/lib/contacts/tag-events';
 import type {
   BulkContactFilterScope,
@@ -12,7 +12,6 @@ import type {
 export const BULK_CHUNK_SIZE = 100;
 const UPSERT_CHUNK_SIZE = 500;
 const TAG_DISPATCH_CONCURRENCY = 20;
-const FILTER_PAGE_SIZE = 1000;
 
 const VALID_DELIVERABILITY_STATUSES = new Set<DeliverabilityStatus>([
   'valid',
@@ -70,8 +69,9 @@ function isEmptyString(value: string | null | undefined): boolean {
 }
 
 /**
- * Resolves explicit contact IDs or filter criteria (matching search + tag filters)
- * into a deduplicated list of contact IDs scoped to `accountId`.
+ * Resolves explicit contact IDs or filter criteria (matching search, tag,
+ * broadcast, and last-message-status filters) into deduplicated contact IDs
+ * scoped to `accountId`.
  */
 export async function resolveTargetContactIds(
   supabase: SupabaseClient,
@@ -98,58 +98,12 @@ export async function resolveTargetContactIds(
     return verified;
   }
 
-  const excluded = new Set((target.excludedIds ?? []).filter(isUuid));
-  const tagIds = Array.from(
-    new Set((target.filter.tagIds ?? []).filter(isUuid))
+  return resolveFilteredContactIds(
+    supabase,
+    accountId,
+    target.filter,
+    target.excludedIds ?? []
   );
-  const search = sanitizeContactSearch(target.filter.search ?? '');
-  const collected: string[] = [];
-
-  let offset = 0;
-  while (true) {
-    if (tagIds.length > 0) {
-      const { data, error } = await supabase.rpc('filter_contacts_by_tags', {
-        p_tag_ids: tagIds,
-        p_search: search || null,
-        p_limit: FILTER_PAGE_SIZE,
-        p_offset: offset,
-      });
-      if (error) throw error;
-      const rows = (data ?? []) as { id: string }[];
-      for (const row of rows) {
-        if (!excluded.has(row.id)) {
-          collected.push(row.id);
-        }
-      }
-      if (rows.length < FILTER_PAGE_SIZE) break;
-    } else {
-      let query = supabase
-        .from('contacts')
-        .select('id')
-        .eq('account_id', accountId)
-        .order('id', { ascending: true })
-        .range(offset, offset + FILTER_PAGE_SIZE - 1);
-
-      const filterExpr = search ? contactSearchFilter(search) : null;
-      if (filterExpr) {
-        query = query.or(filterExpr);
-      }
-
-      const { data, error } = await query;
-      if (error) throw error;
-      const rows = (data ?? []) as { id: string }[];
-      for (const row of rows) {
-        if (!excluded.has(row.id)) {
-          collected.push(row.id);
-        }
-      }
-      if (rows.length < FILTER_PAGE_SIZE) break;
-    }
-
-    offset += FILTER_PAGE_SIZE;
-  }
-
-  return Array.from(new Set(collected));
 }
 
 interface ExistingStandardRow {

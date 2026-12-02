@@ -553,6 +553,8 @@
         "email": "Email",
         "company": "Company",
         "tags": "Tags",
+        "lastBroadcast": "Last Broadcast",
+        "lastMessageStatus": "Last Msg Status",
         "createdAt": "Created"
       },
       "loading": "Loading contacts...",
@@ -583,7 +585,25 @@
       "bulkEditBtn": "Edit fields",
       "bulkTagsBtn": "Manage tags",
       "deliverabilityBadgeUndeliverable": "Undeliverable",
-      "deliverabilityBadgeThrottled": "Throttled"
+      "deliverabilityBadgeThrottled": "Throttled",
+      "allBroadcasts": "All broadcasts",
+      "allLastStatuses": "All last statuses",
+      "rowsPerPageLabel": "Contacts per page",
+      "perPageOption": "{count} per page",
+      "removeBroadcastFilter": "Remove broadcast filter",
+      "statusChipPrefix": "Last status: {status}",
+      "removeStatusFilter": "Remove status filter",
+      "statusSourceBroadcast": "Broadcast",
+      "statusSourceDirect": "Direct",
+      "messageStatusLabels": {
+        "pending": "Pending",
+        "sent": "Sent",
+        "delivered": "Delivered",
+        "read": "Read",
+        "replied": "Replied",
+        "failed": "Failed",
+        "none": "Never sent"
+      }
     },
     "form": {
       "addTitle": "Add Contact",

@@ -1,9 +1,18 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import { toast } from 'sonner';
-import type { Contact, Tag, ContactTag, CustomField } from '@/types';
+import type {
+  Contact,
+  Tag,
+  ContactTag,
+  CustomField,
+  ContactWithDeliveryMeta,
+  LastMessageStatusFilter,
+  LastMessageStatusValue,
+} from '@/types';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -36,6 +45,13 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover';
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
   Search,
   Plus,
   Upload,
@@ -50,6 +66,7 @@ import {
   Filter,
   X,
   Tag as TagIcon,
+  Megaphone,
 } from 'lucide-react';
 import { ContactForm } from '@/components/contacts/contact-form';
 import { ContactDetailView } from '@/components/contacts/contact-detail-view';
@@ -61,16 +78,22 @@ import type { BulkTargetSpec } from '@/lib/contacts/bulk-update';
 import { useCan } from '@/hooks/use-can';
 import { GatedButton } from '@/components/ui/gated-button';
 import { useTranslations } from 'next-intl';
-import {
-  contactSearchFilter,
-  contactSearchPattern,
-} from '@/lib/contacts/search-filter';
-import { pageAfterRangeError, pageAfterShrink } from '@/lib/contacts/page-bounds';
 
-const PAGE_SIZE = 25;
+const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
+const STATUS_FILTER_OPTIONS: readonly LastMessageStatusFilter[] = [
+  'pending',
+  'sent',
+  'delivered',
+  'read',
+  'replied',
+  'failed',
+  'none',
+];
 
-interface ContactWithTags extends Contact {
-  tags?: Tag[];
+interface BroadcastOption {
+  id: string;
+  name: string;
+  template_name: string;
 }
 
 export default function ContactsPage() {
@@ -80,13 +103,20 @@ export default function ContactsPage() {
   const canEdit = useCan('send-messages');
   const canEditSettings = useCan('edit-settings');
 
-  const [contacts, setContacts] = useState<ContactWithTags[]>([]);
+  const [contacts, setContacts] = useState<ContactWithDeliveryMeta[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState<number>(25);
   const [totalCount, setTotalCount] = useState(0);
   // Tag filter — contacts shown must have ANY of these tags (OR).
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  // Combined Broadcast + Last Message Send Status filters
+  const [broadcasts, setBroadcasts] = useState<BroadcastOption[]>([]);
+  const [selectedBroadcastId, setSelectedBroadcastId] = useState<string>('');
+  const [selectedMessageStatus, setSelectedMessageStatus] = useState<
+    LastMessageStatusFilter | ''
+  >('');
 
   // Modals
   const [formOpen, setFormOpen] = useState(false);
@@ -148,6 +178,16 @@ export default function ContactsPage() {
     }
   }, [supabase]);
 
+  const fetchBroadcasts = useCallback(async () => {
+    const { data } = await supabase
+      .from('broadcasts')
+      .select('id, name, template_name')
+      .order('created_at', { ascending: false });
+    if (data) {
+      setBroadcasts(data as BroadcastOption[]);
+    }
+  }, [supabase]);
+
   const clearSelection = useCallback(() => {
     setSelected(new Set());
     setSelectAllMatching(false);
@@ -158,7 +198,7 @@ export default function ContactsPage() {
     const seq = ++fetchSeq.current;
     setLoading(true);
 
-    const filterKey = `${search.trim()}::${selectedTagIds.join(',')}`;
+    const filterKey = `${search.trim()}::${selectedTagIds.join(',')}::${selectedBroadcastId}::${selectedMessageStatus}`;
     if (
       lastFilterKeyRef.current !== null &&
       lastFilterKeyRef.current !== filterKey
@@ -172,101 +212,57 @@ export default function ContactsPage() {
     }
     lastFilterKeyRef.current = filterKey;
 
-    const from = page * PAGE_SIZE;
-    const to = from + PAGE_SIZE - 1;
-    const term = search.trim();
-
-    let contactRows: Contact[];
-    let count: number;
-    let countIsExact = true;
-
-    if (selectedTagIds.length > 0) {
-      // Tag filter active — resolve it server-side (join + distinct +
-      // windowed total count + pagination) so a tag covering many
-      // contacts can't silently truncate the result or overflow an IN
-      // clause. See migration 025_filter_contacts_by_tags.
-      const { data, error } = await supabase.rpc('filter_contacts_by_tags', {
-        p_tag_ids: selectedTagIds,
-        p_search: contactSearchPattern(term),
-        p_limit: PAGE_SIZE,
-        p_offset: from,
+    try {
+      const response = await fetch('/api/contacts/list', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          page,
+          pageSize,
+          search: search.trim() || undefined,
+          tagIds: selectedTagIds.length > 0 ? selectedTagIds : undefined,
+          broadcastId: selectedBroadcastId || undefined,
+          lastMessageStatus: selectedMessageStatus || undefined,
+        }),
       });
-      if (seq !== fetchSeq.current) return; // superseded by a newer fetch
-      if (error) {
-        toast.error(t('toastFailedLoad'));
+      if (seq !== fetchSeq.current) return;
+
+      const body = (await response.json().catch(() => ({}))) as {
+        error?: string;
+        contacts?: ContactWithDeliveryMeta[];
+        totalCount?: number;
+        page?: number;
+      };
+      if (!response.ok) {
+        throw new Error(body.error ?? t('toastFailedLoad'));
+      }
+
+      const nextCount = body.totalCount ?? 0;
+      const nextPage = body.page ?? page;
+      setTotalCount(nextCount);
+      if (nextPage !== page) {
+        setPage(nextPage);
+        return;
+      }
+
+      setContacts(body.contacts ?? []);
+    } catch {
+      if (seq !== fetchSeq.current) return;
+      toast.error(t('toastFailedLoad'));
+    } finally {
+      if (seq === fetchSeq.current) {
         setLoading(false);
-        return;
       }
-      const rows = (data ?? []) as { contact: Contact; total_count: number }[];
-      contactRows = rows.map((r) => r.contact);
-      count = rows.length > 0 ? Number(rows[0].total_count) : 0;
-      countIsExact = rows.length > 0;
-    } else {
-      let query = supabase
-        .from('contacts')
-        .select('*', { count: 'exact' })
-        .order('created_at', { ascending: false })
-        .range(from, to);
-
-      const searchFilter = contactSearchFilter(term, { includeEmail: true });
-      if (searchFilter) query = query.or(searchFilter);
-
-      const { data, count: exactCount, error } = await query;
-      if (seq !== fetchSeq.current) return; // superseded by a newer fetch
-      const pageInRange = error
-        ? pageAfterRangeError(page, PAGE_SIZE, error)
-        : null;
-      if (pageInRange !== null && pageInRange !== page) {
-        setPage(pageInRange);
-        return;
-      }
-      if (error) {
-        toast.error(t('toastFailedLoad'));
-        setLoading(false);
-        return;
-      }
-      contactRows = data ?? [];
-      count = exactCount ?? 0;
     }
-
-    setTotalCount(count);
-
-    const boundedPage = pageAfterShrink(page, count, PAGE_SIZE, countIsExact);
-    if (contactRows.length === 0 && boundedPage !== page) {
-      setPage(boundedPage);
-      return;
-    }
-
-    if (contactRows.length === 0) {
-      setContacts([]);
-      setLoading(false);
-      return;
-    }
-
-    // Fetch tags for these contacts
-    const contactIds = contactRows.map((c) => c.id);
-    const { data: contactTags } = await supabase
-      .from('contact_tags')
-      .select('contact_id, tag_id')
-      .in('contact_id', contactIds);
-    if (seq !== fetchSeq.current) return; // superseded by a newer fetch
-
-    const tagsByContact: Record<string, string[]> = {};
-    contactTags?.forEach((ct) => {
-      if (!tagsByContact[ct.contact_id]) tagsByContact[ct.contact_id] = [];
-      tagsByContact[ct.contact_id].push(ct.tag_id);
-    });
-
-    const enriched: ContactWithTags[] = contactRows.map((c) => ({
-      ...c,
-      tags: (tagsByContact[c.id] ?? [])
-        .map((tid) => tagsMap[tid])
-        .filter(Boolean),
-    }));
-
-    setContacts(enriched);
-    setLoading(false);
-  }, [supabase, page, search, selectedTagIds, tagsMap, t]);
+  }, [
+    page,
+    pageSize,
+    search,
+    selectedTagIds,
+    selectedBroadcastId,
+    selectedMessageStatus,
+    t,
+  ]);
 
   // Load-once-on-mount-ish data fetches. Each setter inside runs
   // inside an async promise completion (Supabase await), not
@@ -281,7 +277,9 @@ export default function ContactsPage() {
     fetchTags();
     // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchCustomFields();
-  }, [fetchTags, fetchCustomFields]);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    fetchBroadcasts();
+  }, [fetchTags, fetchCustomFields, fetchBroadcasts]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -352,6 +350,8 @@ export default function ContactsPage() {
         filter: {
           search: search.trim() || undefined,
           tagIds: selectedTagIds.length > 0 ? selectedTagIds : undefined,
+          broadcastId: selectedBroadcastId || undefined,
+          lastMessageStatus: selectedMessageStatus || undefined,
         },
         excludedIds:
           excludedMatching.size > 0 ? Array.from(excludedMatching) : undefined,
@@ -447,16 +447,23 @@ export default function ContactsPage() {
     setBulkDeleteOpen(false);
   }
 
-  const totalPages = Math.ceil(totalCount / PAGE_SIZE);
+  const totalPages = Math.ceil(totalCount / pageSize);
   const hasNext = page < totalPages - 1;
   const hasPrev = page > 0;
 
-  // Tag filter helpers. Every change resets to page 0 — the result set
-  // shrinks/grows so page N may no longer be valid (mirrors the search box).
+  // Filter helpers. Every change resets to page 0 — the result set
+  // shrinks/grows so page N may no longer be valid.
   const allTags = Object.values(tagsMap).sort((a, b) =>
     a.name.localeCompare(b.name)
   );
-  const hasActiveFilters = search.trim().length > 0 || selectedTagIds.length > 0;
+  const selectedBroadcast = broadcasts.find(
+    (b) => b.id === selectedBroadcastId
+  );
+  const hasActiveFilters =
+    search.trim().length > 0 ||
+    selectedTagIds.length > 0 ||
+    selectedBroadcastId.length > 0 ||
+    selectedMessageStatus.length > 0;
 
   function toggleTagFilter(tagId: string) {
     setSelectedTagIds((prev) =>
@@ -470,6 +477,51 @@ export default function ContactsPage() {
   function clearTagFilters() {
     setSelectedTagIds([]);
     setPage(0);
+  }
+
+  function clearAllFilters() {
+    setSelectedTagIds([]);
+    setSelectedBroadcastId('');
+    setSelectedMessageStatus('');
+    setPage(0);
+  }
+
+  function statusLabel(status: LastMessageStatusFilter | LastMessageStatusValue): string {
+    switch (status) {
+      case 'pending':
+      case 'sending':
+        return t('messageStatusLabels.pending');
+      case 'sent':
+        return t('messageStatusLabels.sent');
+      case 'delivered':
+        return t('messageStatusLabels.delivered');
+      case 'read':
+        return t('messageStatusLabels.read');
+      case 'replied':
+        return t('messageStatusLabels.replied');
+      case 'failed':
+        return t('messageStatusLabels.failed');
+      case 'none':
+        return t('messageStatusLabels.none');
+    }
+  }
+
+  function statusBadgeClasses(status: LastMessageStatusValue): string {
+    switch (status) {
+      case 'pending':
+      case 'sending':
+        return 'bg-muted text-muted-foreground';
+      case 'sent':
+        return 'bg-sky-500/15 text-sky-600 dark:text-sky-400';
+      case 'delivered':
+        return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400';
+      case 'read':
+        return 'bg-teal-500/15 text-teal-700 dark:text-teal-300';
+      case 'replied':
+        return 'bg-primary/15 text-primary';
+      case 'failed':
+        return 'bg-destructive/15 text-destructive';
+    }
   }
 
   return (
@@ -515,10 +567,10 @@ export default function ContactsPage() {
         </div>
       </div>
 
-      {/* Search + tag filter */}
+      {/* Search + combined filters + page size */}
       <div className="space-y-2">
-        <div className="flex flex-col sm:flex-row gap-2">
-          <div className="relative w-full max-w-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-64">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
             <Input
               value={search}
@@ -594,6 +646,81 @@ export default function ContactsPage() {
             </PopoverContent>
           </Popover>
 
+          <Select
+            value={selectedBroadcastId || 'all'}
+            onValueChange={(val) => {
+              const next = val === 'all' || !val ? '' : val;
+              setSelectedBroadcastId(next);
+              setPage(0);
+            }}
+          >
+            <SelectTrigger className="w-48 bg-card border-border text-foreground">
+              <Megaphone className="size-3.5 text-muted-foreground shrink-0" />
+              <SelectValue>
+                {selectedBroadcast ? selectedBroadcast.name : t('allBroadcasts')}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{t('allBroadcasts')}</SelectItem>
+              {broadcasts.map((b) => (
+                <SelectItem key={b.id} value={b.id}>
+                  {b.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Select
+            value={selectedMessageStatus || 'all'}
+            onValueChange={(val) => {
+              const next =
+                val === 'all' || !val ? '' : (val as LastMessageStatusFilter);
+              setSelectedMessageStatus(next);
+              setPage(0);
+            }}
+          >
+            <SelectTrigger className="w-44 bg-card border-border text-foreground">
+              <SelectValue>
+                {selectedMessageStatus
+                  ? statusLabel(selectedMessageStatus)
+                  : t('allLastStatuses')}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">{t('allLastStatuses')}</SelectItem>
+              {STATUS_FILTER_OPTIONS.map((statusOpt) => (
+                <SelectItem key={statusOpt} value={statusOpt}>
+                  {statusLabel(statusOpt)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Select
+            value={String(pageSize)}
+            onValueChange={(val) => {
+              const parsed = Number(val);
+              if (parsed === 25 || parsed === 50 || parsed === 100) {
+                setPageSize(parsed);
+                setPage(0);
+              }
+            }}
+          >
+            <SelectTrigger
+              className="w-36 bg-card border-border text-foreground"
+              aria-label={t('rowsPerPageLabel')}
+            >
+              <SelectValue>{t('perPageOption', { count: pageSize })}</SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              {PAGE_SIZE_OPTIONS.map((size) => (
+                <SelectItem key={size} value={String(size)}>
+                  {t('perPageOption', { count: size })}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
           {contacts.length > 0 && !selectAllMatching && (
             <Button
               type="button"
@@ -609,8 +736,10 @@ export default function ContactsPage() {
           )}
         </div>
 
-        {/* Active tag-filter chips */}
-        {selectedTagIds.length > 0 && (
+        {/* Active filter chips */}
+        {(selectedTagIds.length > 0 ||
+          selectedBroadcastId ||
+          selectedMessageStatus) && (
           <div className="flex flex-wrap items-center gap-1.5">
             {selectedTagIds.map((id) => {
               const tag = tagsMap[id];
@@ -635,8 +764,41 @@ export default function ContactsPage() {
                 </span>
               );
             })}
+            {selectedBroadcast && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-primary">
+                <Megaphone className="size-3" />
+                {selectedBroadcast.name}
+                <button
+                  onClick={() => {
+                    setSelectedBroadcastId('');
+                    setPage(0);
+                  }}
+                  aria-label={t('removeBroadcastFilter')}
+                  className="hover:opacity-70"
+                >
+                  <X className="size-3" />
+                </button>
+              </span>
+            )}
+            {selectedMessageStatus && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
+                {t('statusChipPrefix', {
+                  status: statusLabel(selectedMessageStatus),
+                })}
+                <button
+                  onClick={() => {
+                    setSelectedMessageStatus('');
+                    setPage(0);
+                  }}
+                  aria-label={t('removeStatusFilter')}
+                  className="hover:opacity-70"
+                >
+                  <X className="size-3" />
+                </button>
+              </span>
+            )}
             <button
-              onClick={clearTagFilters}
+              onClick={clearAllFilters}
               className="text-xs text-muted-foreground hover:text-foreground px-1"
             >
               {t('clearAll')}
@@ -729,16 +891,18 @@ export default function ContactsPage() {
               <TableHead className="text-muted-foreground">{t('tableColumns.name')}</TableHead>
               <TableHead className="text-muted-foreground">{t('tableColumns.phone')}</TableHead>
               <TableHead className="text-muted-foreground hidden md:table-cell">{t('tableColumns.email')}</TableHead>
-              <TableHead className="text-muted-foreground hidden lg:table-cell">{t('tableColumns.company')}</TableHead>
+              <TableHead className="text-muted-foreground hidden xl:table-cell">{t('tableColumns.company')}</TableHead>
               <TableHead className="text-muted-foreground hidden md:table-cell">{t('tableColumns.tags')}</TableHead>
-              <TableHead className="text-muted-foreground hidden lg:table-cell">{t('tableColumns.createdAt')}</TableHead>
+              <TableHead className="text-muted-foreground hidden md:table-cell">{t('tableColumns.lastBroadcast')}</TableHead>
+              <TableHead className="text-muted-foreground">{t('tableColumns.lastMessageStatus')}</TableHead>
+              <TableHead className="text-muted-foreground hidden xl:table-cell">{t('tableColumns.createdAt')}</TableHead>
               <TableHead className="text-muted-foreground w-12" />
             </TableRow>
           </TableHeader>
           <TableBody>
             {loading ? (
               <TableRow className="border-border">
-                <TableCell colSpan={8} className="text-center py-12">
+                <TableCell colSpan={10} className="text-center py-12">
                   <div className="flex flex-col items-center gap-2">
                     <Loader2 className="size-6 animate-spin text-primary" />
                     <p className="text-sm text-muted-foreground">{t('loading')}</p>
@@ -747,7 +911,7 @@ export default function ContactsPage() {
               </TableRow>
             ) : contacts.length === 0 ? (
               <TableRow className="border-border">
-                <TableCell colSpan={8} className="text-center py-12">
+                <TableCell colSpan={10} className="text-center py-12">
                   <div className="flex flex-col items-center gap-2">
                     <Users className="size-8 text-muted-foreground" />
                     <p className="text-sm text-muted-foreground">
@@ -816,7 +980,7 @@ export default function ContactsPage() {
                   <TableCell className="text-muted-foreground hidden md:table-cell text-sm">
                     {contact.email || <span className="text-muted-foreground">-</span>}
                   </TableCell>
-                  <TableCell className="text-muted-foreground hidden lg:table-cell text-sm">
+                  <TableCell className="text-muted-foreground hidden xl:table-cell text-sm">
                     {contact.company || <span className="text-muted-foreground">-</span>}
                   </TableCell>
                   <TableCell className="hidden md:table-cell">
@@ -844,7 +1008,66 @@ export default function ContactsPage() {
                       )}
                     </div>
                   </TableCell>
-                  <TableCell className="text-muted-foreground text-xs hidden lg:table-cell">
+                  <TableCell
+                    className="hidden md:table-cell text-xs"
+                    onClick={(e) => {
+                      if (contact.lastBroadcast) e.stopPropagation();
+                    }}
+                  >
+                    {contact.lastBroadcast ? (
+                      <div className="min-w-0">
+                        <Link
+                          href={`/broadcasts/${contact.lastBroadcast.broadcastId}`}
+                          className="font-medium text-primary hover:underline truncate block max-w-[170px]"
+                          title={
+                            contact.lastBroadcast.templateName
+                              ? `${contact.lastBroadcast.broadcastName} (${contact.lastBroadcast.templateName})`
+                              : contact.lastBroadcast.broadcastName
+                          }
+                        >
+                          {contact.lastBroadcast.broadcastName}
+                        </Link>
+                        <span className="text-[11px] text-muted-foreground block">
+                          {new Date(
+                            contact.lastBroadcast.sentAt ??
+                              contact.lastBroadcast.createdAt
+                          ).toLocaleDateString('en-US', {
+                            month: 'short',
+                            day: 'numeric',
+                          })}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">-</span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    {contact.lastMessage ? (
+                      <div
+                        className="flex flex-col items-start gap-0.5"
+                        title={
+                          contact.lastMessage.errorMessage ??
+                          new Date(contact.lastMessage.sentAt).toLocaleString()
+                        }
+                      >
+                        <span
+                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${statusBadgeClasses(
+                            contact.lastMessage.status
+                          )}`}
+                        >
+                          {statusLabel(contact.lastMessage.status)}
+                        </span>
+                        <span className="text-[10px] text-muted-foreground">
+                          {contact.lastMessage.source === 'broadcast'
+                            ? t('statusSourceBroadcast')
+                            : t('statusSourceDirect')}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground">-</span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground text-xs hidden xl:table-cell">
                     {new Date(contact.created_at).toLocaleDateString('en-US', {
                       month: 'short',
                       day: 'numeric',
@@ -901,38 +1124,40 @@ export default function ContactsPage() {
       </div>
 
       {/* Pagination */}
-      {totalPages > 1 && (
-        <div className="flex items-center justify-between">
+      {totalCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground">
             {t('showingPagination', {
-              start: page * PAGE_SIZE + 1,
-              end: Math.min((page + 1) * PAGE_SIZE, totalCount),
-              total: totalCount
+              start: page * pageSize + 1,
+              end: Math.min((page + 1) * pageSize, totalCount),
+              total: totalCount,
             })}
           </p>
-          <div className="flex items-center gap-1">
-            <Button
-              variant="outline"
-              size="icon-sm"
-              disabled={!hasPrev}
-              onClick={() => setPage((p) => p - 1)}
-              className="border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
-            >
-              <ChevronLeft className="size-4" />
-            </Button>
-            <span className="text-xs text-muted-foreground px-2">
-              {t('pageCount', { page: page + 1, total: totalPages })}
-            </span>
-            <Button
-              variant="outline"
-              size="icon-sm"
-              disabled={!hasNext}
-              onClick={() => setPage((p) => p + 1)}
-              className="border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
-            >
-              <ChevronRight className="size-4" />
-            </Button>
-          </div>
+          {totalPages > 1 && (
+            <div className="flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="icon-sm"
+                disabled={!hasPrev}
+                onClick={() => setPage((p) => p - 1)}
+                className="border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
+              >
+                <ChevronLeft className="size-4" />
+              </Button>
+              <span className="text-xs text-muted-foreground px-2">
+                {t('pageCount', { page: page + 1, total: totalPages })}
+              </span>
+              <Button
+                variant="outline"
+                size="icon-sm"
+                disabled={!hasNext}
+                onClick={() => setPage((p) => p + 1)}
+                className="border-border text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-30"
+              >
+                <ChevronRight className="size-4" />
+              </Button>
+            </div>
+          )}
         </div>
       )}
 

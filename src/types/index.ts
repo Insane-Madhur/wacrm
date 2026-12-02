@@ -736,9 +736,54 @@ export interface BulkContactStandardFields {
   deliverability_status?: DeliverabilityStatus;
 }
 
+export type LastMessageStatusValue =
+  | 'pending'
+  | 'sending'
+  | 'sent'
+  | 'delivered'
+  | 'read'
+  | 'replied'
+  | 'failed';
+
+export type LastMessageStatusFilter =
+  | 'pending'
+  | 'sent'
+  | 'delivered'
+  | 'read'
+  | 'replied'
+  | 'failed'
+  | 'none';
+
+export interface ContactLastBroadcastSummary {
+  broadcastId: string;
+  broadcastName: string;
+  templateName: string | null;
+  status: RecipientStatus;
+  sentAt: string | null;
+  createdAt: string;
+  errorCode: number | null;
+  errorMessage: string | null;
+}
+
+export interface ContactLastMessageSummary {
+  source: 'broadcast' | 'message';
+  status: LastMessageStatusValue;
+  sentAt: string;
+  errorCode: number | null;
+  errorMessage: string | null;
+}
+
+export interface ContactWithDeliveryMeta extends Contact {
+  tags?: Tag[];
+  lastBroadcast?: ContactLastBroadcastSummary | null;
+  lastMessage?: ContactLastMessageSummary | null;
+}
+
 export interface BulkContactFilterScope {
   search?: string;
   tagIds?: string[];
+  broadcastId?: string;
+  lastMessageStatus?: LastMessageStatusFilter;
 }
 
 export type ImportDuplicateMode = 'skip' | 'fill_empty' | 'overwrite';

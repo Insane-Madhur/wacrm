@@ -553,6 +553,8 @@
         "email": "E-mail",
         "company": "Empresa",
         "tags": "Tags",
+        "lastBroadcast": "Último disparo",
+        "lastMessageStatus": "Status últ. msg",
         "createdAt": "Criado em"
       },
       "loading": "Carregando contatos...",
@@ -583,7 +585,25 @@
       "bulkEditBtn": "Editar campos",
       "bulkTagsBtn": "Gerenciar tags",
       "deliverabilityBadgeUndeliverable": "Não entregável",
-      "deliverabilityBadgeThrottled": "Limitado"
+      "deliverabilityBadgeThrottled": "Limitado",
+      "allBroadcasts": "Todos os disparos",
+      "allLastStatuses": "Todos os status",
+      "rowsPerPageLabel": "Contatos por página",
+      "perPageOption": "{count} por página",
+      "removeBroadcastFilter": "Remover filtro de disparo",
+      "statusChipPrefix": "Último status: {status}",
+      "removeStatusFilter": "Remover filtro de status",
+      "statusSourceBroadcast": "Disparo",
+      "statusSourceDirect": "Direto",
+      "messageStatusLabels": {
+        "pending": "Pendente",
+        "sent": "Enviado",
+        "delivered": "Entregue",
+        "read": "Lido",
+        "replied": "Respondido",
+        "failed": "Falhou",
+        "none": "Nunca enviado"
+      }
     },
     "form": {
       "addTitle": "Adicionar contato",

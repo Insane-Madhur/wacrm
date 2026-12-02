@@ -52,13 +52,29 @@ function parseTargetSpec(raw: unknown): BulkTargetSpec | null {
     const tagIds = Array.isArray(filterObj.tagIds)
       ? filterObj.tagIds.filter((v): v is string => typeof v === 'string')
       : undefined;
+    const broadcastId =
+      typeof filterObj.broadcastId === 'string' && filterObj.broadcastId.trim()
+        ? filterObj.broadcastId.trim()
+        : undefined;
+    const lastMessageStatus =
+      typeof filterObj.lastMessageStatus === 'string' &&
+      filterObj.lastMessageStatus.trim()
+        ? (filterObj.lastMessageStatus.trim() as
+            | 'pending'
+            | 'sent'
+            | 'delivered'
+            | 'read'
+            | 'replied'
+            | 'failed'
+            | 'none')
+        : undefined;
     const excludedIds = Array.isArray(obj.excludedIds)
       ? obj.excludedIds.filter((v): v is string => typeof v === 'string')
       : undefined;
 
     return {
       mode: 'filter',
-      filter: { search, tagIds },
+      filter: { search, tagIds, broadcastId, lastMessageStatus },
       excludedIds,
     };
   }

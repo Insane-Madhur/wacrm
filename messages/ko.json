@@ -553,6 +553,8 @@
         "email": "이메일",
         "company": "회사",
         "tags": "태그",
+        "lastBroadcast": "마지막 브로드캐스트",
+        "lastMessageStatus": "마지막 메시지 상태",
         "createdAt": "생성일"
       },
       "loading": "연락처를 불러오는 중...",
@@ -583,7 +585,25 @@
       "bulkEditBtn": "필드 편집",
       "bulkTagsBtn": "태그 관리",
       "deliverabilityBadgeUndeliverable": "전송 불가",
-      "deliverabilityBadgeThrottled": "제한됨"
+      "deliverabilityBadgeThrottled": "제한됨",
+      "allBroadcasts": "모든 브로드캐스트",
+      "allLastStatuses": "모든 최근 상태",
+      "rowsPerPageLabel": "페이지당 연락처 수",
+      "perPageOption": "페이지당 {count}개",
+      "removeBroadcastFilter": "브로드캐스트 필터 제거",
+      "statusChipPrefix": "최근 상태: {status}",
+      "removeStatusFilter": "상태 필터 제거",
+      "statusSourceBroadcast": "브로드캐스트",
+      "statusSourceDirect": "개별 메시지",
+      "messageStatusLabels": {
+        "pending": "대기 중",
+        "sent": "보냄",
+        "delivered": "전달됨",
+        "read": "읽음",
+        "replied": "답장함",
+        "failed": "실패",
+        "none": "발송 기록 없음"
+      }
     },
     "form": {
       "addTitle": "연락처 추가",
