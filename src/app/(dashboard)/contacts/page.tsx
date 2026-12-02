@@ -593,6 +593,20 @@ export default function ContactsPage() {
               )}
             </PopoverContent>
           </Popover>
+
+          {contacts.length > 0 && !selectAllMatching && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setSelectAllMatching(true);
+                setExcludedMatching(new Set());
+              }}
+              className="border-border text-muted-foreground hover:bg-muted shrink-0"
+            >
+              {t('selectAllMatching', { count: totalCount })}
+            </Button>
+          )}
         </div>
 
         {/* Active tag-filter chips */}
