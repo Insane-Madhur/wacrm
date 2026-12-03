@@ -2487,7 +2487,7 @@
     }
   },
   "Metadata": {
-    "description": "Modelo de CRM para WhatsApp que você pode hospedar por conta própria."
+    "description": "CRM para WhatsApp Business com caixa compartilhada, disparos, contatos, pipelines e automações."
   },
   "Currency": {
     "USD": "Dólar americano",
@@ -2946,7 +2946,7 @@
     "whatsappConfig": {
       "fetchFailed": "Falha ao buscar a configuração",
       "noConfig": "Nenhuma configuração do WhatsApp salva ainda. Preencha o formulário e clique em Salvar configuração.",
-      "tokenCorrupted": "O token de acesso salvo não pode ser descriptografado com a ENCRYPTION_KEY atual. Isso geralmente significa que a chave mudou ou é diferente entre ambientes (local vs Hostinger vs Vercel). Clique em \"Redefinir configuração\" abaixo e salve novamente.",
+      "tokenCorrupted": "O token de acesso salvo não pode ser descriptografado com a ENCRYPTION_KEY atual. Isso geralmente significa que a chave mudou ou é diferente entre ambientes (local vs produção vs Vercel). Clique em \"Redefinir configuração\" abaixo e salve novamente.",
       "credentialsRequired": "access_token e phone_number_id são obrigatórios",
       "phoneIdDigits": "O Phone Number ID deve conter apenas dígitos — é o ID numérico exibido em Meta → WhatsApp → API Setup, não o número de telefone em si.",
       "wabaIdDigits": "O WhatsApp Business Account ID deve conter apenas dígitos — copie-o de Meta → WhatsApp → API Setup.",

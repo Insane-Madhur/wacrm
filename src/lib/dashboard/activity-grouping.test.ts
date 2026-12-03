@@ -4,13 +4,13 @@ import { groupInboundMessages } from './activity-grouping'
 describe('groupInboundMessages', () => {
   it('collapses messages from the same conversation into one entry', () => {
     const groups = groupInboundMessages([
-      { id: 'm4', conversationId: 'c1', who: 'Arnas', at: '2026-10-16T10:04:00Z' },
+      { id: 'm4', conversationId: 'c1', who: 'Madhur', at: '2026-10-16T10:04:00Z' },
       { id: 'm3', conversationId: 'c2', who: 'Maria', at: '2026-10-16T10:03:00Z' },
-      { id: 'm2', conversationId: 'c1', who: 'Arnas', at: '2026-10-16T10:02:00Z' },
-      { id: 'm1', conversationId: 'c1', who: 'Arnas', at: '2026-10-16T10:01:00Z' },
+      { id: 'm2', conversationId: 'c1', who: 'Madhur', at: '2026-10-16T10:02:00Z' },
+      { id: 'm1', conversationId: 'c1', who: 'Madhur', at: '2026-10-16T10:01:00Z' },
     ])
     expect(groups).toEqual([
-      { id: 'm4', conversationId: 'c1', who: 'Arnas', at: '2026-10-16T10:04:00Z', count: 3 },
+      { id: 'm4', conversationId: 'c1', who: 'Madhur', at: '2026-10-16T10:04:00Z', count: 3 },
       { id: 'm3', conversationId: 'c2', who: 'Maria', at: '2026-10-16T10:03:00Z', count: 1 },
     ])
   })

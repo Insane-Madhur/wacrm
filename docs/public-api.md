@@ -88,7 +88,7 @@ Requests are limited **per key**: **120 requests per minute**. On a
 - `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`
 
 > The limiter is in-memory and **per process**. A single-instance
-> deploy (the common case for a self-hosted fork) is fine as-is. If
+> deploy is fine as-is. If
 > you scale to multiple instances, swap the limiter for a shared
 > store (Redis/Upstash) — see the note at the top of
 > `src/lib/rate-limit.ts`. The limit is otherwise unenforced across
@@ -394,8 +394,6 @@ internal targets are refused at delivery time.
 
 ## Roadmap
 
-The public API now covers messaging, contacts, conversations,
-broadcasts, and outbound webhooks — the full scope of
-[#245](https://github.com/ArnasDon/wacrm/issues/245). Future ideas
-(deals/pipelines, templates, flows, a delivery queue for webhooks) are
-not yet scheduled.
+The public API covers messaging, contacts, conversations, broadcasts,
+and outbound webhooks. Future ideas (deals/pipelines, templates,
+flows, a delivery queue for webhooks) are on the roadmap.

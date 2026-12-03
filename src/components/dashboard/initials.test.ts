@@ -8,7 +8,7 @@ describe('initialsOf', () => {
   })
 
   it('uses two letters of a single name', () => {
-    expect(initialsOf('arnas')).toBe('AR')
+    expect(initialsOf('madhur')).toBe('MA')
   })
 
   it('falls back to # for phone numbers and empty names', () => {

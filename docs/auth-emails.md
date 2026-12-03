@@ -68,8 +68,8 @@ ADDITIONAL_REDIRECT_URLS=https://crm.example.com/**,http://localhost:3000/**
 
 (Older setups name these `GOTRUE_SITE_URL` and `GOTRUE_URI_ALLOW_LIST`.)
 Restart the auth container afterwards. A self-hosted stack whose `.env`
-still has the example `SITE_URL=http://localhost:3000` produces exactly
-the symptom in [issue #595](https://github.com/ArnasDon/wacrm/issues/595).
+still has the example `SITE_URL=http://localhost:3000` causes emailed
+links to point to localhost.
 
 ### Local Supabase CLI (`supabase start`)
 
@@ -116,7 +116,7 @@ your production origin.
 | You see | Likely cause |
 |---|---|
 | Link in the email is `http://localhost:3000…` in production | Site URL still at its default and/or your origin missing from Redirect URLs (see above). On self-hosted: `SITE_URL` in the Docker `.env`. |
-| Link points at the right domain but a 404 | You're on a build older than the one that added `/auth/callback` and `/reset-password`. Update your fork. |
+| Link points at the right domain but a 404 | You're on a build older than the one that added `/auth/callback` and `/reset-password`. Pull the latest `main`. |
 | `/login` says the link expired | Links are single-use and time-limited (Supabase default: 1 hour for recovery). Request a new one. |
 | `/login` says the link couldn't be used | Opened in a different browser than the one that requested it (PKCE), or already used. See the section above. |
 | Link works on localhost but not through a tunnel/proxy | Should not happen — the callback redirects with a relative `Location`. Check that your proxy forwards the `/auth/callback` path and its query string untouched. |

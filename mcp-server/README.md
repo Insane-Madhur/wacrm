@@ -1,8 +1,8 @@
-# wacrm MCP server
+# WA CRM MCP server
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server for
-**[wacrm](https://github.com/ArnasDon/wacrm)** — the self-hostable
-WhatsApp CRM. It lets MCP clients (Claude Desktop, Claude Code, Cursor,
+**[WA CRM](https://github.com/Insane-Madhur/wacrm)** — the WhatsApp Business
+CRM. It lets MCP clients (Claude Desktop, Claude Code, Cursor,
 and others) drive your CRM in natural language:
 
 > "How many conversations are still open?"

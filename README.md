@@ -41,3 +41,13 @@ cp .env.local.example .env.local
 
 # Run development server
 npm run dev
+```
+
+## Verification & Testing
+
+```bash
+npm run typecheck   # TypeScript strict check
+npm run lint        # ESLint verification
+npm test            # Full Vitest suite
+npm run build       # Production Next.js build
+```

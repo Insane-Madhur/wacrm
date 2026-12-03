@@ -1,28 +1,28 @@
 {
   "name": "wacrm",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
-  "description": "Self-hostable CRM template for WhatsApp built on Next.js and Supabase — shared inbox, contacts, sales pipelines, broadcasts, and no-code automations.",
+  "description": "Full-stack WhatsApp Business CRM built with Next.js and Supabase — shared inbox, paced broadcast campaigns, contacts with custom fields & bulk actions, sales pipelines, visual flow automations, and AI assistants.",
   "license": "MIT",
-  "author": "Arnas Donauskas",
-  "homepage": "https://github.com/ArnasDon/wacrm",
+  "author": "Madhur <madhur.vdominate@gmail.com>",
+  "homepage": "https://github.com/Insane-Madhur/wacrm",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ArnasDon/wacrm.git"
+    "url": "git+https://github.com/Insane-Madhur/wacrm.git"
   },
   "bugs": {
-    "url": "https://github.com/ArnasDon/wacrm/issues"
+    "url": "https://github.com/Insane-Madhur/wacrm/issues"
   },
   "keywords": [
     "crm",
     "whatsapp",
     "whatsapp-business-api",
+    "whatsapp-cloud-api",
     "nextjs",
     "supabase",
     "automation",
     "broadcast",
-    "self-hosted",
-    "template"
+    "saas"
   ],
   "engines": {
     "node": ">=22.12.0"
